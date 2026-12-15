@@ -93,6 +93,17 @@ export interface BackendCatalogSnapshot {
 	readonly skills: readonly BackendSkill[];
 }
 
+export interface BackendGenerateTitleParams extends BackendIdentity {
+	readonly preferredModel?: string;
+	readonly force?: boolean;
+}
+
+export interface BackendGenerateTitleResult {
+	readonly title?: string;
+	readonly model?: string;
+	readonly skipped?: "already-named" | "empty-conversation" | "no-model" | "empty-output" | "stale";
+}
+
 export interface BackendProcessSnapshot {
 	readonly generationId: string;
 	readonly pid: number;
@@ -119,6 +130,7 @@ export const BackendRestore = new RequestType<BackendIdentity & { readonly input
 export const BackendResumeRecovery = new RequestType<BackendIdentity, RestoreOperation | null, void>("pi-backend/resumeRecovery");
 export const BackendPendingRecovery = new RequestType<BackendIdentity & { readonly sessionFile: string }, RestoreOperation | null, void>("pi-backend/pendingRecovery");
 export const BackendMarkSubmitted = new RequestType<BackendIdentity & { readonly requestId: string; readonly userEntryId: string }, void, void>("pi-backend/markSubmitted");
+export const BackendGenerateTitle = new RequestType<BackendGenerateTitleParams, BackendGenerateTitleResult, void>("pi-backend/generateTitle");
 export const BackendShutdown = new RequestType<{ readonly generationId: string; readonly deadline: number }, void, void>("pi-backend/shutdown");
 export const BackendEvent = new NotificationType<BackendEventParams>("pi-backend/event");
 export const BackendUi = new NotificationType<BackendUiParams>("pi-backend/ui");

@@ -35,11 +35,15 @@ describe("会话运行状态下拉同步", () => {
 		const sessionId = await startSession(api, turn1Prompt);
 		const sessionFile = await waitForIdle(api, sessionId);
 		const resource = sessionUri(sessionId);
+		const matchCurrentRow = (rows: readonly string[]): string | undefined => {
+			const base = api.list.baseLabel(sessionId);
+			return rows.find((row) => (base !== undefined && row.includes(base)) || row.includes("STATUS-ONE"));
+		};
 
 		// 等待 VS Code AgentSessionsModel 的 500ms 节流刷新与我们的确认重发收敛
 		const afterTurn1 = await waitFor("第一轮结束后代理会话下拉框清除运行中前缀", async () => {
 			const rows = await readPickerRows(page);
-			const match = rows.find((row) => row.includes("STATUS-ONE"));
+			const match = matchCurrentRow(rows);
 			return match !== undefined && !match.includes("[运行中]") ? match : undefined;
 		}, 15_000, 500);
 		assert.equal(afterTurn1.includes("[运行中]"), false);
@@ -63,7 +67,7 @@ describe("会话运行状态下拉同步", () => {
 
 		const duringTurn2 = await waitFor("第二轮运行期间代理会话下拉框显示运行中前缀", async () => {
 			const rows = await readPickerRows(page);
-			const match = rows.find((row) => row.includes("STATUS-ONE"));
+			const match = matchCurrentRow(rows);
 			return match !== undefined && match.includes("[运行中]") ? match : undefined;
 		}, 15_000, 500);
 		assert.ok(duringTurn2.includes("[运行中]"));
@@ -76,7 +80,7 @@ describe("会话运行状态下拉同步", () => {
 
 		const afterTurn2 = await waitFor("第二轮结束后代理会话下拉框再次清除运行中前缀", async () => {
 			const rows = await readPickerRows(page);
-			const match = rows.find((row) => row.includes("STATUS-ONE"));
+			const match = matchCurrentRow(rows);
 			return match !== undefined && !match.includes("[运行中]") ? match : undefined;
 		}, 15_000, 500);
 		assert.equal(afterTurn2.includes("[运行中]"), false);
@@ -84,7 +88,7 @@ describe("会话运行状态下拉同步", () => {
 		// 再等待 1.5s 确认不会被任何后续心跳或 tryUpdateItemForModel 回写为运行中
 		await sleep(1_500);
 		const finalRows = await readPickerRows(page);
-		const finalMatch = finalRows.find((row) => row.includes("STATUS-ONE"));
+		const finalMatch = matchCurrentRow(finalRows);
 		assert.ok(finalMatch, `下拉列表中找不到已完成会话：${JSON.stringify(finalRows)}`);
 		assert.equal(finalMatch.includes("[运行中]"), false, `下拉列表仍显示运行中：${finalMatch}`);
 		assert.equal((await chatHeaderTitle(page)).includes("[运行中]"), false, "顶部标题栏不应残留 [运行中]");

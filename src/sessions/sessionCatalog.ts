@@ -12,6 +12,7 @@ export interface SessionRecord {
 	readonly sessionDir: string;
 	readonly name: string | undefined;
 	readonly firstMessage: string;
+	readonly messageCount?: number;
 	readonly created: Date;
 	readonly modified: Date;
 	readonly parentSessionPath: string | undefined;
@@ -87,6 +88,7 @@ export class SessionCatalog {
 				sessionDir,
 				name: info.name,
 				firstMessage: info.firstMessage,
+				messageCount: info.messageCount,
 				created: info.created,
 				modified: info.modified,
 				parentSessionPath: info.parentSessionPath,

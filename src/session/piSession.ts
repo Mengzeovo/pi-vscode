@@ -32,7 +32,7 @@ import type { PiRuntime } from "../pi/piRuntime";
 import { type PiProcessExit } from "../pi/rpcProcess";
 import { BackendSessionChannel, type SharedBackendClient } from "../pi/sharedBackend";
 import { OperationStore, type OwnershipRecord, type RestoreOperation } from "../backend/operationStore";
-import type { BackendSessionSnapshot } from "../backend/protocol";
+import type { BackendGenerateTitleResult, BackendSessionSnapshot } from "../backend/protocol";
 import type { SessionOperationKind } from "../sessions/sessionIndicator";
 import { availableCopilotTools, invokeCopilotTool } from "../tools/copilotTools";
 import { findDefinitions, findReferences, readDiagnostics } from "../tools/editorTools";
@@ -61,8 +61,8 @@ export interface SessionServices {
 	readonly piExtensionPath: string;
 	readonly snapshots: SnapshotStore;
 	readonly log: (line: string) => void;
-	/** 会话标题变化（Pi 扩展的 setTitle） */
-	readonly onTitle: (sessionId: string, title: string) => void;
+	/** 会话标题变化（Pi 扩展的 setTitle 或 session_info_changed） */
+	readonly onTitle: (sessionId: string, title: string | undefined) => void;
 	/** 会话进程退出、写入权限释放后通知 */
 	readonly onReleased: (sessionId: string) => void;
 	/** Pi 写入会话文件后通知（用于刷新列表） */
@@ -84,6 +84,7 @@ export interface RunOutcome {
 	readonly aborted: boolean;
 	readonly error: string | undefined;
 	readonly interrupted: boolean;
+	readonly handledByCommand?: boolean;
 }
 
 interface PendingRequest {
@@ -146,6 +147,8 @@ export class PiSession implements vscode.Disposable {
 	private lastSnapshotKey: string | undefined;
 	private starting: Promise<void> | undefined;
 	private ready = false;
+	private autoTitleEligible = false;
+	private autoTitleDone = false;
 	private recoveryDraft: RestoreOperation | undefined;
 	private exitSubscriptions: Array<() => void> = [];
 	/** 本窗口中由扩展创建（还没有文件的新会话或分叉出的会话），首次写入时不需要确认其他写入方 */
@@ -364,6 +367,12 @@ export class PiSession implements vscode.Disposable {
 				throw new Error(`Pi 打开的会话文件 ${state.sessionFile ?? "无"} 与预期的 ${this.location.sessionFile} 不一致`);
 			}
 			this.location.sessionFile = state.sessionFile;
+			if (!this.autoTitleDone) {
+				this.autoTitleEligible = state.messageCount === 0 && !state.sessionName;
+				if (!this.autoTitleEligible) {
+					this.autoTitleDone = true;
+				}
+			}
 			this.contentReleased = !this.services.hasSubscriptions();
 			if (!this.contentReleased) await process.subscribe(viewSubscription);
 			else await process.unsubscribe(viewSubscription);
@@ -498,7 +507,7 @@ export class PiSession implements vscode.Disposable {
 					this.detach(binding);
 					this.notifyStateChange();
 					this.services.onSessionFile(this.location);
-					return { aborted: false, error: undefined, interrupted: false };
+					return { aborted: false, error: undefined, interrupted: false, handledByCommand: true };
 				}
 			}
 			return await this.waitForBinding(binding, context);
@@ -634,6 +643,12 @@ export class PiSession implements vscode.Disposable {
 				if (event.message.role === "user") {
 					this.onUserMessage(userMessageText(event.message.content));
 				}
+				break;
+			case "session_info_changed":
+				if (event.name) {
+					this.markAutoTitleDone();
+				}
+				this.services.onTitle(this.location.sessionId, event.name);
 				break;
 			default:
 				break;
@@ -973,9 +988,35 @@ export class PiSession implements vscode.Disposable {
 		}
 	}
 
+	/** 标记当前会话不再自动生成标题（已完成自动命名或用户手动命名） */
+	markAutoTitleDone(): void {
+		this.autoTitleEligible = false;
+		this.autoTitleDone = true;
+	}
+
+	/** 若该会话具备首次自动生成标题资格，则消费该资格并返回 true */
+	consumeAutoTitleEligibility(): boolean {
+		if (!this.autoTitleEligible || this.autoTitleDone) {
+			return false;
+		}
+		this.autoTitleEligible = false;
+		this.autoTitleDone = true;
+		return true;
+	}
+
 	/** 通过运行中的 Pi 进程写入会话名称 */
 	async setName(name: string): Promise<void> {
+		this.markAutoTitleDone();
 		await this.requireProcess().send({ type: "set_session_name", name });
+	}
+
+	/** 在共享后台调用模型为当前会话生成简短标题并写入 session_info */
+	async generateTitle(options?: { readonly preferredModel?: string; readonly force?: boolean }): Promise<BackendGenerateTitleResult> {
+		const process = this.process;
+		if (!this.ready || !process || process.hasExited) {
+			return { skipped: "stale" };
+		}
+		return process.generateTitle(options);
 	}
 
 	async compact(stream: vscode.ChatResponseStream): Promise<void> {

@@ -11,6 +11,7 @@ import { ForkService } from "./fork/forkService";
 import { PiHub } from "./session/hub";
 import { buildSessionPresentation } from "./sessions/sessionIndicator";
 import { SessionList } from "./sessions/sessionList";
+import { NEW_SESSION_LABEL, sessionTitleFromMessage } from "./sessions/sessionTitle";
 import { parseSessionResource, SESSION_TYPE, sessionResource } from "./sessions/sessionUri";
 
 /** 测试通过 `vscode.extensions.getExtension("local.pi-harness").exports` 取得 */
@@ -28,11 +29,11 @@ export interface PiHarnessApi {
 let activeHub: PiHub | undefined;
 
 function newSessionLabel(request: { readonly prompt: string; readonly command?: string }): string {
-	const text = request.prompt.trim().split(/\r?\n/, 1)[0] ?? "";
-	if (text.length > 0) {
-		return text.length > 80 ? `${text.slice(0, 80)}…` : text;
+	const label = sessionTitleFromMessage(request.prompt);
+	if (label !== undefined) {
+		return label;
 	}
-	return request.command !== undefined ? `/${request.command}` : "新的 Pi 会话";
+	return request.command !== undefined ? `/${request.command}` : NEW_SESSION_LABEL;
 }
 
 export function activate(context: vscode.ExtensionContext): PiHarnessApi {

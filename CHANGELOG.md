@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.2.9 — 2026-12-15
+
+- 修复首条消息调用技能或附带上下文时会话标题显示原始 `<skill name="..." location="...">` / `<vscode-context>` XML 标签的问题（`sessionTitle.ts`、`sessionList.ts`、`sessionCatalog.ts`、`commands.ts`、`extension.ts`、`contentProvider.ts`、`forkService.ts`）：
+  - 默认标题提取逻辑自动剥离 `<skill ...>...</skill>` 与 `<vscode-context>...</vscode-context>` 包装块，并将未展开的 `/skill:<name>` 规范化为 `/<name>`；有附加问题时显示 `/<skill名> <问题首行>`，仅调用技能时显示 `/<skill名>`，对历史已有会话（含分叉与终端会话）即时生效。
+- 新增会话标题自动生成与手动重新生成能力（`sessionTitle.ts`、`backend/protocol.ts`、`backend/registry.ts`、`sharedBackend.ts`、`piSession.ts`、`hub.ts`、`participant.ts`、`commands.ts`）：
+  - 新建未命名会话在首轮对话正常完成后，后台经 Pi `modelRuntime.completeSimple` 发起独立单轮总结请求（不阻塞会话、不触发 `[运行中]` 状态、不污染对话上下文与缓存），清洗后自动持久化为 `.jsonl` 的 `session_info` 并在 VS Code 下拉列表与标题栏即时同步；若用户已手动命名或在生成期间重命名，则自动放弃覆写。
+  - 新增配置项 `piHarness.autoGenerateTitle`（默认开启）与 `piHarness.autoTitleModel`（可选指定 `provider/modelId` 或模型 ID，留空复用当前会话模型，不可用时自动回退）。
+  - 新增命令 **Pi: 生成会话标题**（`piHarness.generateTitle`，同步加入会话列表右键菜单），支持对任意已有会话手动（重新）生成标题；同时监听 Pi 的 `session_info_changed` 事件实时同步会话名称变化。
+  - 新增 `test/runtime/sessionTitle.test.ts` 单元测试及 `test/ui-suite/05-auto-title.test.ts` 真实 VS Code UI 端到端回归测试。
+
 ## 0.2.8 — 2026-12-15
 
 - 修复已完成 Pi 会话在 Chat 标题栏“按名称搜索代理会话”下拉列表中残留 `[运行中]` 前缀及悬停 `状态：运行中` 的问题（`sessionIndicator.ts`、`sessionList.ts`、`commands.ts`）：

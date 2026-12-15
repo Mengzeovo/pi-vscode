@@ -3,7 +3,7 @@
 	"publisher": "local",
 	"displayName": "Pi Harness",
 	"description": "在 VS Code Chat 中使用 Pi 编码代理",
-	"version": "0.2.8",
+	"version": "0.2.9",
 	"license": "UNLICENSED",
 	"private": true,
 	"repository": {
@@ -96,6 +96,11 @@
 				"category": "Pi"
 			},
 			{
+				"command": "piHarness.generateTitle",
+				"title": "生成会话标题",
+				"category": "Pi"
+			},
+			{
 				"command": "piHarness.deleteSession",
 				"title": "删除",
 				"category": "Pi"
@@ -169,19 +174,24 @@
 			],
 			"chat/chatSessions": [
 				{
-					"command": "piHarness.reloadSession",
-					"when": "chatSessionType == pi-harness",
-					"group": "1_edit@3"
-				},
-				{
 					"command": "piHarness.renameSession",
 					"when": "chatSessionType == pi-harness",
 					"group": "1_edit@1"
 				},
 				{
-					"command": "piHarness.deleteSession",
+					"command": "piHarness.generateTitle",
 					"when": "chatSessionType == pi-harness",
 					"group": "1_edit@2"
+				},
+				{
+					"command": "piHarness.deleteSession",
+					"when": "chatSessionType == pi-harness",
+					"group": "1_edit@3"
+				},
+				{
+					"command": "piHarness.reloadSession",
+					"when": "chatSessionType == pi-harness",
+					"group": "1_edit@4"
 				},
 				{
 					"command": "piHarness.continueInTerminal",
@@ -211,6 +221,16 @@
 					"default": 10,
 					"minimum": 0,
 					"markdownDescription": "共享后台保留的空闲会话目标数量。正在执行、仍有界面订阅或操作未完成的会话继续保留。"
+				},
+				"piHarness.autoGenerateTitle": {
+					"type": "boolean",
+					"default": true,
+					"markdownDescription": "在未手动命名的新 Pi 会话完成首轮对话后，后台调用模型自动生成简短会话标题并写入会话文件。"
+				},
+				"piHarness.autoTitleModel": {
+					"type": "string",
+					"default": "",
+					"markdownDescription": "自动或手动生成会话标题时优先使用的模型（例如 `deepseek/deepseek-flash` 或模型 ID）。留空时优先复用当前会话模型，不可用时自动回退。"
 				}
 			}
 		}

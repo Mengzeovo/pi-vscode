@@ -11,10 +11,10 @@ import {
 	timingEqual,
 } from "./sessionIndicator";
 import { parseSessionResource, sessionResource } from "./sessionUri";
+import { defaultSessionLabel, NEW_SESSION_LABEL } from "./sessionTitle";
 
 const REFRESH_DELAY_MS = 300;
 const LABEL_CONFIRM_DELAYS_MS = [150, 600, 1800] as const;
-const NEW_SESSION_LABEL = "新的 Pi 会话";
 
 interface ItemExtras {
 	readonly archived: boolean;
@@ -42,11 +42,6 @@ function toChatSessionStatus(kind: SessionStatusKind): vscode.ChatSessionStatus 
 		case "completed":
 			return vscode.ChatSessionStatus.Completed;
 	}
-}
-
-function firstLine(text: string): string {
-	const line = text.trim().split(/\r?\n/, 1)[0] ?? "";
-	return line.length > 80 ? `${line.slice(0, 80)}…` : line;
 }
 
 /** 把每个已打开工作区文件夹的 Pi 会话放入 VS Code 的会话列表，并在会话目录变化时刷新 */
@@ -278,7 +273,10 @@ export class SessionList implements vscode.Disposable {
 	}
 
 	private recordItem(record: SessionRecord, forceReplace: boolean): vscode.ChatSessionItem {
-		const baseLabel = this.hub.title(record.sessionId) ?? record.name ?? (record.firstMessage.trim().length > 0 ? firstLine(record.firstMessage) : NEW_SESSION_LABEL);
+		const fallbackLabel = record.messageCount === 0
+			? (this.baseLabels.get(record.sessionId) ?? NEW_SESSION_LABEL)
+			: NEW_SESSION_LABEL;
+		const baseLabel = this.hub.title(record.sessionId) ?? record.name ?? defaultSessionLabel(record.firstMessage, fallbackLabel);
 		const created = record.created.getTime();
 		const modified = record.modified.getTime();
 		this.baseLabels.set(record.sessionId, baseLabel);

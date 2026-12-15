@@ -2,8 +2,9 @@ import { existsSync } from "node:fs";
 import type { FileEntry } from "@earendil-works/pi-coding-agent";
 import * as vscode from "vscode";
 import type { PiHub } from "../session/hub";
+import { sessionTitleFromMessage } from "../sessions/sessionTitle";
 import { isUntitledResource, parseSessionResource } from "../sessions/sessionUri";
-import { renderHistory } from "./historyRenderer";
+import { renderHistory, userMessageText } from "./historyRenderer";
 import { optionsOfState } from "./sessionOptions";
 
 /** 会话文件中最近一次设置的会话名称 */
@@ -63,8 +64,15 @@ export class PiContentProvider implements vscode.ChatSessionContentProvider {
 			sessionId,
 			branch.filter((entry) => entry.type === "message" && entry.message.role === "user").map((entry) => entry.id),
 		);
+		const firstUser =
+			branch.find((entry) => entry.type === "message" && entry.message.role === "user")
+			?? entries.find((entry) => entry.type === "message" && entry.message.role === "user");
+		const fallbackTitle =
+			firstUser?.type === "message" && firstUser.message.role === "user"
+				? sessionTitleFromMessage(userMessageText(firstUser.message.content))
+				: undefined;
 		return {
-			title: this.hub.title(sessionId) ?? sessionNameOf(entries),
+			title: this.hub.title(sessionId) ?? sessionNameOf(entries) ?? fallbackTitle,
 			history: rendered.turns,
 			options,
 			requestHandler: undefined,

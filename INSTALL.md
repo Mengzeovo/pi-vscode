@@ -1,4 +1,4 @@
-# Pi Harness 0.2.8 安装与使用
+# Pi Harness 0.2.9 安装与使用
 
 ## 运行条件
 
@@ -22,7 +22,7 @@ pi
 安装交付的扩展包：
 
 ```powershell
-code --install-extension pi-harness-0.2.8.vsix
+code --install-extension pi-harness-0.2.9.vsix
 ```
 
 在命令面板执行 **Preferences: Configure Runtime Arguments**，在 `argv.json` 的对象中加入：
@@ -96,6 +96,8 @@ Fork Conversation 可以复制请求之前的历史，并提供文件恢复选�
 
 - `piHarness.piPackagePath`：指定 Pi 包目录；留空时优先定位 Pi 托管安装（`~/.pi/agent/install`），未找到时回退到 `npm root -g`。
 - `piHarness.sessionResidencyLimit`：空闲会话的保留目标数量。
+- `piHarness.autoGenerateTitle`：新建未命名会话在首轮对话完成后是否后台自动生成简短标题（默认开启）。
+- `piHarness.autoTitleModel`：自动或手动生成会话标题时优先使用的模型（`provider/modelId` 或模型 ID）；留空时优先复用当前会话模型。
 - Copilot 查询工具需要当前 VS Code 配置已登录且实际提供这些工具。
 
 VS Code 1.144.0 和 1.144.1 在关闭未发送消息的 Editor 草稿，或将草稿提交为正式会话时，没有通知扩展释放原草稿输入状态。这些草稿的目录监视保留至扩展停用；正式会话按自身身份管理资源。两个版本的实际检查和接口依据记录在 `ACCEPTANCE.md`。

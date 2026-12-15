@@ -363,7 +363,13 @@ export class PiHub implements vscode.Disposable {
 				snapshots: this.snapshots,
 				log: (line) => this.log(line),
 				onTitle: (sessionId, title) => {
-					this.titles.set(sessionId, title);
+					const cleaned = title?.trim();
+					if (cleaned) {
+						this.titles.set(sessionId, cleaned);
+						this.sessions.get(sessionId)?.markAutoTitleDone();
+					} else {
+						this.titles.delete(sessionId);
+					}
 					this.changed.fire(sessionId);
 				},
 				onReleased: (sessionId) => this.changed.fire(sessionId),
@@ -388,6 +394,7 @@ export class PiHub implements vscode.Disposable {
 
 	setTitle(sessionId: string, title: string): void {
 		this.titles.set(sessionId, title);
+		this.sessions.get(sessionId)?.markAutoTitleDone();
 	}
 
 	sessionError(sessionId: string): string | undefined {

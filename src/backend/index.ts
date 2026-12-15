@@ -1,6 +1,6 @@
 import { writeSync } from "node:fs";
 import { createMessageConnection, IPCMessageReader, IPCMessageWriter } from "vscode-jsonrpc/node";
-import { BackendCatalog, BackendCommand, BackendInitialize, BackendMarkSubmitted, BackendOpen, BackendPendingRecovery, BackendPrepareSession, BackendRecordFileIntent, BackendRelease, BackendReload, BackendRespondUi, BackendRestore, BackendResumeRecovery, BackendSetProtection, BackendShutdown, BackendSubscribe, BackendUnsubscribe, BackendValidateIdentity } from "./protocol";
+import { BackendCatalog, BackendCommand, BackendGenerateTitle, BackendInitialize, BackendMarkSubmitted, BackendOpen, BackendPendingRecovery, BackendPrepareSession, BackendRecordFileIntent, BackendRelease, BackendReload, BackendRespondUi, BackendRestore, BackendResumeRecovery, BackendSetProtection, BackendShutdown, BackendSubscribe, BackendUnsubscribe, BackendValidateIdentity } from "./protocol";
 import type { BackendRegistry } from "./registry";
 
 if (!process.send) throw new Error("Pi 后台必须通过具有 IPC 通道的 fork 启动");
@@ -56,6 +56,7 @@ connection.onRequest(BackendRestore, (params) => current().restore(params, param
 connection.onRequest(BackendResumeRecovery, async (params) => (await current().resumeRecovery(params)) ?? null);
 connection.onRequest(BackendPendingRecovery, (params) => current().pendingRecovery(params) ?? null);
 connection.onRequest(BackendMarkSubmitted, (params) => current().markSubmitted(params));
+connection.onRequest(BackendGenerateTitle, (params) => current().generateTitle(params));
 connection.onNotification(BackendRespondUi, (params) => current().respondUi(params));
 connection.onRequest(BackendShutdown, async (params) => { current().assertGeneration(params); shuttingDown = true; await current().shutdown(params.deadline); setImmediate(() => process.disconnect()); });
 connection.listen();

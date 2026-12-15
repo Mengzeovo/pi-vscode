@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as vscode from "vscode";
 import { parseJson } from "../../src/util/json";
-import { env, harness, lastAssistantText, openInSidebar, readBranch, sendInSidebar, sessionUri, startSession, userMessages, waitFor, waitForIdle } from "../suite/helpers";
+import { env, harness, lastAssistantText, openInSidebar, readBranch, readEntries, sendInSidebar, sessionUri, startSession, userMessages, waitFor, waitForIdle } from "../suite/helpers";
 import { dialogButton, requestRow, workbench } from "../ui-suite/ui";
 
 const phase = process.env.PI_HARNESS_UI_PHASE;
@@ -27,7 +27,14 @@ describe("重新打开窗口", () => {
 			const { sessionId, sessionFile } = parseJson<{ sessionId: string; sessionFile: string }>(readFileSync(stateFile(), "utf8"), stateFile());
 			await vscode.commands.executeCommand("piHarness.refreshSessions");
 			const item = await waitFor("会话列表中的会话", () => api.controller.items.get(sessionUri(sessionId)));
-			assert.match(item.label, /BEFORE-RELOAD/);
+			const persistedName = (await readEntries(api, sessionFile))
+				.filter((entry): entry is Extract<typeof entry, { type: "session_info" }> => entry.type === "session_info")
+				.at(-1)?.name?.trim();
+			if (persistedName) {
+				assert.equal(item.label, persistedName);
+			} else {
+				assert.match(item.label, /BEFORE-RELOAD/);
+			}
 			await openInSidebar(sessionId);
 			await requestRow(page, "BEFORE-RELOAD").waitFor({ timeout: 30_000 });
 			await sendInSidebar("Reply with exactly: AFTER-RELOAD. Do not use any tools.", false);

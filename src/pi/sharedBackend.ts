@@ -9,8 +9,8 @@ import {
 	BackendPrepareSession, BackendRelease, BackendReload, BackendRespondUi, BackendSessionChanged,
 	BackendSessionReleased, BackendSetProtection, BackendShutdown, BackendSnapshot, BackendSubscribe,
 	BackendUi, BackendUnsubscribe, BackendValidateIdentity,
-	BackendRecordFileIntent, BackendRestore, BackendResumeRecovery, BackendPendingRecovery, BackendMarkSubmitted,
-	type BackendCatalogSnapshot, type BackendEventParams, type BackendOpenParams, type BackendProcessSnapshot,
+	BackendRecordFileIntent, BackendRestore, BackendResumeRecovery, BackendPendingRecovery, BackendMarkSubmitted, BackendGenerateTitle,
+	type BackendCatalogSnapshot, type BackendEventParams, type BackendGenerateTitleResult, type BackendOpenParams, type BackendProcessSnapshot,
 	type BackendSessionSnapshot, type BackendUiParams,
 } from "../backend/protocol";
 import type { OwnershipRecord, RestoreInput, RestoreOperation } from "../backend/operationStore";
@@ -429,6 +429,10 @@ export class BackendSessionChannel {
 	unsubscribe(subscriptionId: string): Promise<void> { return this.backend.request(BackendUnsubscribe, { sessionId: this.sessionId, generationId: this.generationId, subscriptionId }, this.generationId); }
 	async reload(): Promise<void> { this.acceptSnapshot(await this.backend.request(BackendReload, { sessionId: this.sessionId, generationId: this.generationId, operationId: randomUUID() }, this.generationId)); }
 	protect(params: { recovery: boolean; commits?: number; archived?: boolean; name?: string }): Promise<void> { return this.backend.request(BackendSetProtection, { sessionId: this.sessionId, generationId: this.generationId, ...params }, this.generationId); }
+	generateTitle(params?: { readonly preferredModel?: string; readonly force?: boolean }): Promise<BackendGenerateTitleResult> {
+		if (this.hasExited) return Promise.resolve({ skipped: "stale" });
+		return this.backend.request(BackendGenerateTitle, { sessionId: this.sessionId, generationId: this.generationId, ...params }, this.generationId);
+	}
 	shutdown(stop = false, reason: "release" | "archive" | "delete" | "terminal" = "release"): Promise<void> { return this.backend.release(this.sessionId, stop, reason); }
 	exit(exit: PiProcessExit, error?: Error): void {
 		if (this.hasExited) return;

@@ -6,11 +6,19 @@ import { availableParallelism } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { AgentSession, AgentSessionEvent, AgentSessionRuntime, AgentSessionServices, JsonAgentSessionEvent, RpcSessionState, ScopedModel, SessionManager, Theme } from "@earendil-works/pi-coding-agent";
 import { createMessageConnection, SocketMessageReader, SocketMessageWriter, type MessageConnection } from "vscode-jsonrpc/node";
 import { FileRestoreApply, FileRestorePrepare, FileWaitForIdle, Hello, type CommitIdentity, type CopilotToolDeclaration } from "../../shared/protocol";
+import {
+	AUTO_TITLE_SYSTEM_PROMPT,
+	buildAutoTitlePrompt,
+	extractAutoTitleInput,
+	parseModelRef,
+	sanitizeGeneratedTitle,
+} from "../sessions/sessionTitle";
 import { BackendCatalogChanged, BackendEvent, BackendSessionChanged, BackendSessionReleased, BackendSnapshot, BackendUi,
-		type BackendCatalogSnapshot, type BackendCommandInput, type BackendIdentity, type BackendInitializeParams, type BackendOpenParams, type BackendRestoreInput, type BackendRpcCommand, type BackendSessionSnapshot } from "./protocol";
+		type BackendCatalogSnapshot, type BackendCommandInput, type BackendGenerateTitleParams, type BackendGenerateTitleResult, type BackendIdentity, type BackendInitializeParams, type BackendOpenParams, type BackendRestoreInput, type BackendRpcCommand, type BackendSessionSnapshot } from "./protocol";
 import { OperationSequence, ResourceFactory, type SessionResources } from "./resources";
 import { BackendUiBridge } from "./ui";
 import { OperationStore, type RestoreInput, type RestoreOperation } from "./operationStore";
@@ -18,6 +26,7 @@ import { RecoveryCoordinator } from "./recoveryCoordinator";
 
 const LOAD_TIMEOUT_MS = 60_000;
 const CLOSE_TIMEOUT_MS = 10_000;
+const TITLE_TIMEOUT_MS = 25_000;
 
 function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 function cwdKey(cwd: string): string { const normalized = resolve(cwd); return process.platform === "win32" ? normalized.toLowerCase() : normalized; }
@@ -80,6 +89,7 @@ interface Resident {
 	cleanupUnconfirmed?: string;
 	extensionFlags?: Map<string, boolean | string>;
 	tools?: { active: string[]; known: Set<string> };
+	titleAbort?: AbortController;
 }
 
 export class BackendRegistry {
@@ -337,6 +347,8 @@ export class BackendRegistry {
 
 	private checkLifecycle(entry: Resident): void { if (entry.lifecycleErrors.length) throw new Error(entry.lifecycleErrors.join("\n")); }
 	private async closeRuntime(entry: Resident, reload: boolean): Promise<void> {
+		entry.titleAbort?.abort();
+		entry.titleAbort = undefined;
 		if (!entry.runtime) return;
 		if (entry.closing) return entry.closing;
 		const runtime = entry.runtime;
@@ -498,6 +510,8 @@ export class BackendRegistry {
 	async release(identity: BackendIdentity, stop: boolean, reason: "release" | "archive" | "delete" | "terminal" | "lru" = "release"): Promise<void> {
 		const entry = this.get(identity);
 		entry.reloadPending = false;
+		entry.titleAbort?.abort();
+		entry.titleAbort = undefined;
 		const closing = entry.control.run(async () => {
 			if (this.sessions.get(identity.sessionId) !== entry) throw new Error("会话已经释放");
 			if (reason === "lru" && !entry.archived && this.sessions.size <= this.factory.options.residencyLimit) return;
@@ -527,7 +541,7 @@ export class BackendRegistry {
 	getRecoveryContext(identity: BackendIdentity): { session: AgentSession; sessionManager: SessionManager; invalidate(): void; stopAndWait(): Promise<void>; control: OperationSequence } {
 		const entry = this.get(identity);
 		if (!entry.runtime) throw new Error("历史恢复需要已加载的会话运行时");
-		return { session: entry.runtime.session, sessionManager: entry.manager, invalidate: () => { entry.recovery = true; entry.epoch++; entry.identities.clear(); if (entry.resources) entry.resources.scope.blocked = true; }, stopAndWait: () => this.stop(entry), control: entry.control };
+		return { session: entry.runtime.session, sessionManager: entry.manager, invalidate: () => { entry.titleAbort?.abort(); entry.titleAbort = undefined; entry.recovery = true; entry.epoch++; entry.identities.clear(); if (entry.resources) entry.resources.scope.blocked = true; }, stopAndWait: () => this.stop(entry), control: entry.control };
 	}
 
 	private createRecovery(entry: Resident): RecoveryCoordinator {
@@ -536,7 +550,7 @@ export class BackendRegistry {
 			session: entry.runtime.session,
 			reopen: (file) => this.factory.sdk.SessionManager.open(file, entry.options.sessionDir, entry.options.cwd),
 			assertOwnership: () => { const owner = entry.store.latestOwnership(); if (owner?.state !== "running" || owner.ownershipId !== entry.options.ownershipId || owner.generationId !== entry.options.generationId) throw new Error("会话恢复的写入授权已失效"); },
-			invalidate: () => { entry.recovery = true; entry.epoch++; entry.identities.clear(); entry.resources!.scope.blocked = true; },
+			invalidate: () => { entry.titleAbort?.abort(); entry.titleAbort = undefined; entry.recovery = true; entry.epoch++; entry.identities.clear(); entry.resources!.scope.blocked = true; },
 			stopAndWait: () => this.stop(entry),
 			files: {
 				prepare: (params) => entry.connection!.sendRequest(FileRestorePrepare, params),
@@ -577,6 +591,161 @@ export class BackendRegistry {
 		const entry = this.get(identity);
 		entry.coordinator?.markSubmitted(identity.requestId, identity.userEntryId);
 		entry.recovery = false;
+	}
+
+	private resolveTitleModels(session: AgentSession, preferredModel?: string): Model<Api>[] {
+		const available = session.modelRuntime.getAvailableSnapshot();
+		const candidates: Model<Api>[] = [];
+		const add = (model: Model<Api> | undefined): void => {
+			if (!model) return;
+			if (!candidates.some((item) => item.provider === model.provider && item.id === model.id)) {
+				candidates.push(model);
+			}
+		};
+		const trimmedPreferred = preferredModel?.trim();
+		const parsed = trimmedPreferred ? parseModelRef(trimmedPreferred) : undefined;
+		if (parsed) {
+			const matched = parsed.provider !== undefined
+				? (available.find((item) => item.provider === parsed.provider && item.id === parsed.modelId)
+					?? (session.modelRuntime.hasConfiguredAuth(parsed.provider)
+						? session.modelRuntime.getModel(parsed.provider, parsed.modelId)
+						: undefined))
+				: available.find((item) => item.id === parsed.modelId);
+			if (matched) {
+				add(matched);
+			} else {
+				console.warn(`自动生成标题配置的模型不可用：${trimmedPreferred}，将回退使用当前会话模型`);
+			}
+		} else if (trimmedPreferred) {
+			console.warn(`自动生成标题配置的模型格式无效：${trimmedPreferred}，应为 provider/modelId 或 modelId`);
+		}
+		add(session.model);
+		if (candidates.length === 0) {
+			add(available[0]);
+		}
+		return candidates;
+	}
+
+	private isTitleTargetValid(entry: Resident): boolean {
+		return Boolean(
+			entry.runtime?.session
+			&& entry.accepting
+			&& !entry.recovery
+			&& !entry.reloadPending
+			&& !entry.closing
+			&& entry.state !== "released"
+			&& entry.state !== "releasing"
+			&& entry.state !== "protected",
+		);
+	}
+
+	async generateTitle(params: BackendGenerateTitleParams): Promise<BackendGenerateTitleResult> {
+		const entry = this.get(params);
+		const session = entry.runtime?.session;
+		if (!session || !this.isTitleTargetValid(entry)) {
+			return { skipped: "stale" };
+		}
+		if (!params.force && session.sessionName) {
+			return { skipped: "already-named" };
+		}
+		const input = extractAutoTitleInput(entry.manager.getBranch());
+		const prompt = input ? buildAutoTitlePrompt(input) : undefined;
+		if (!prompt) {
+			return { skipped: "empty-conversation" };
+		}
+		const candidates = this.resolveTitleModels(session, params.preferredModel);
+		if (candidates.length === 0) {
+			return { skipped: "no-model" };
+		}
+
+		const generation = entry.generation;
+		const epoch = entry.epoch;
+		entry.titleAbort?.abort();
+		const controller = new AbortController();
+		entry.titleAbort = controller;
+		const timeout = setTimeout(() => controller.abort(new Error("自动生成标题超时")), TITLE_TIMEOUT_MS);
+
+		try {
+			let lastError: unknown;
+			let selectedModelKey: string | undefined;
+			let generatedTitle: string | undefined;
+
+			for (const model of candidates) {
+				if (controller.signal.aborted) {
+					return { skipped: "stale" };
+				}
+				const modelKey = `${model.provider}/${model.id}`;
+				try {
+					const levels = this.factory.thinkingLevels(model);
+					const firstLevel = levels[0];
+					const reasoning = !model.reasoning || levels.includes("off") || !firstLevel || firstLevel === "off"
+						? undefined
+						: firstLevel;
+					const maxTokens = !model.reasoning ? Math.min(256, model.maxTokens > 0 ? model.maxTokens : 256) : undefined;
+					const response = await session.modelRuntime.completeSimple(
+						model,
+						{
+							systemPrompt: AUTO_TITLE_SYSTEM_PROMPT,
+							messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
+						},
+						{
+							signal: controller.signal,
+							cacheRetention: "none",
+							maxRetries: 1,
+							timeoutMs: TITLE_TIMEOUT_MS,
+							sessionId: randomUUID(),
+							...(reasoning !== undefined ? { reasoning } : {}),
+							...(maxTokens !== undefined ? { maxTokens } : {}),
+						},
+					);
+					if (response.stopReason === "error" || response.stopReason === "aborted") {
+						throw new Error(response.errorMessage || `模型返回 ${response.stopReason}`);
+					}
+					const rawText = response.content
+						.filter((block): block is { type: "text"; text: string } => block.type === "text" && typeof block.text === "string")
+						.map((block) => block.text)
+						.join("\n");
+					selectedModelKey = modelKey;
+					generatedTitle = sanitizeGeneratedTitle(rawText);
+					if (generatedTitle) {
+						break;
+					}
+				} catch (error) {
+					lastError = error;
+					if (controller.signal.aborted) {
+						return { skipped: "stale" };
+					}
+					console.warn(`自动生成标题使用模型 ${modelKey} 失败：${message(error)}`);
+				}
+			}
+
+			if (
+				controller.signal.aborted
+				|| entry.generation !== generation
+				|| entry.epoch !== epoch
+				|| entry.runtime?.session !== session
+				|| !this.isTitleTargetValid(entry)
+			) {
+				return { skipped: "stale" };
+			}
+			if (!params.force && session.sessionName) {
+				return { skipped: "already-named" };
+			}
+			if (!generatedTitle) {
+				if (lastError !== undefined) {
+					throw lastError;
+				}
+				return { skipped: "empty-output", model: selectedModelKey };
+			}
+			session.setSessionName(generatedTitle);
+			this.publish(entry);
+			return { title: generatedTitle, model: selectedModelKey };
+		} finally {
+			clearTimeout(timeout);
+			if (entry.titleAbort === controller) {
+				entry.titleAbort = undefined;
+			}
+		}
 	}
 
 	private findReusableCatalogSession(key: string, projectTrusted: boolean): Resident | undefined {

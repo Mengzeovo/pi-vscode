@@ -11,6 +11,7 @@ import { serializeFile } from "../edits/fileIdentity";
 import type { PiHub } from "../session/hub";
 import { CancelledByUser, type PiSession, type SessionLocation } from "../session/piSession";
 import { parseSessionResource, sessionResource } from "../sessions/sessionUri";
+import { sessionTitleFromMessage } from "../sessions/sessionTitle";
 import { createBranchedSessionReadOnly, readSessionSnapshot, safeBusyLeafId } from "./branchedSnapshot";
 
 interface FileRestore {
@@ -194,7 +195,7 @@ export class ForkService {
 		}
 		this.hub.markCreatedHere(forked.sessionId);
 		await this.restoreFiles(restoreFiles);
-		const label = `分叉：${request ? request.prompt.slice(0, 40) : "完整会话"}`;
+		const label = `分叉：${request ? (sessionTitleFromMessage(request.prompt, 40) ?? request.prompt.slice(0, 40)) : "完整会话"}`;
 		const item = this.controller.createChatSessionItem(sessionResource(forked.sessionId), label);
 		item.timing = { created: Date.now() };
 		item.iconPath = new vscode.ThemeIcon("repo-forked");

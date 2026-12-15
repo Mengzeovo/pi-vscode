@@ -37,6 +37,7 @@ export class PiParticipant {
 			return fail("工作区未受信任，Pi 不会启动。");
 		}
 		this.hub.beginRequest(sessionId);
+		let autoTitleSession: PiSession | undefined;
 		try {
 			// 工作目录取自 VS Code 为该会话保存的选项值；选项组的条目由所有 Pi 会话共用
 			const values = valuesFromOptions(sessionContext.initialSessionOptions);
@@ -106,6 +107,9 @@ export class PiParticipant {
 				return fail(outcome.error);
 			}
 			this.hub.clearSessionError(sessionId);
+			if (!outcome.aborted && !outcome.interrupted && !outcome.handledByCommand && !session.isBusy && this.shouldTriggerAutoTitle(sessionId, session)) {
+				autoTitleSession = session;
+			}
 			return {};
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -113,8 +117,46 @@ export class PiParticipant {
 			throw error;
 		} finally {
 			this.hub.endRequest(sessionId);
+			if (autoTitleSession) {
+				this.scheduleAutoTitle(sessionId, autoTitleSession);
+			}
 		}
 	};
+
+	private shouldTriggerAutoTitle(sessionId: string, session: PiSession): boolean {
+		const enabled = vscode.workspace.getConfiguration("piHarness").get<boolean>("autoGenerateTitle", true);
+		if (!enabled) {
+			return false;
+		}
+		if (this.hub.title(sessionId) !== undefined) {
+			session.markAutoTitleDone();
+			return false;
+		}
+		return session.consumeAutoTitleEligibility();
+	}
+
+	private scheduleAutoTitle(sessionId: string, session: PiSession): void {
+		const preferredModel = vscode.workspace.getConfiguration("piHarness").get<string>("autoTitleModel", "").trim();
+		void session
+			.generateTitle({
+				...(preferredModel.length > 0 ? { preferredModel } : {}),
+				force: false,
+			})
+			.then(
+				(result) => {
+					if (result.title) {
+						this.hub.log(`[会话 ${sessionId.slice(0, 8)}] 自动生成标题：${result.title}${result.model ? `（${result.model}）` : ""}`);
+						if (this.hub.title(sessionId) !== result.title) {
+							this.hub.setTitle(sessionId, result.title);
+							this.hub.notifyChanged(sessionId);
+						}
+					}
+				},
+				(error: unknown) => {
+					this.hub.log(`[会话 ${sessionId.slice(0, 8)}] 自动生成标题失败：${error instanceof Error ? error.message : String(error)}`);
+				},
+			);
+	}
 
 	/**
 	 * VS Code 中编辑一条请求并提交时，会撤销通过 externalEdit 记录的修改并移除该请求及之后的请求，

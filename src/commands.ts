@@ -7,9 +7,10 @@ import { EDIT_ENTRY_TYPE, type EditEntryData } from "../shared/protocol";
 import { OPEN_DIFF_COMMAND } from "./chat/toolParts";
 import type { EditRecord } from "./edits/fileGate";
 import type { PiHub } from "./session/hub";
-import type { PiSession, SessionLocation } from "./session/piSession";
+import { CancelledByUser, type PiSession, type SessionLocation } from "./session/piSession";
 import { stripSessionStatusPrefix } from "./sessions/sessionIndicator";
 import type { SessionList } from "./sessions/sessionList";
+import { defaultSessionLabel } from "./sessions/sessionTitle";
 import { parseSessionResource } from "./sessions/sessionUri";
 import { OperationStore } from "./backend/operationStore";
 import { isUntitledResource } from "./sessions/sessionUri";
@@ -107,6 +108,77 @@ async function renameSession(hub: PiHub, list: SessionList, item: vscode.ChatSes
 	hub.notifyChanged(sessionId);
 }
 
+async function pickSavedSessionResource(hub: PiHub, item: vscode.ChatSessionItem | undefined, title: string): Promise<vscode.Uri | undefined> {
+	const resource = item?.resource ?? vscode.window.activeChatPanelSessionResource;
+	if (resource && resource.scheme === "pi-harness" && !isUntitledResource(resource)) {
+		return resource;
+	}
+	const records = await hub.listSessions();
+	const selected = await vscode.window.showQuickPick(
+		records.map((record) => ({
+			label: hub.title(record.sessionId) ?? record.name ?? defaultSessionLabel(record.firstMessage, record.sessionId),
+			description: record.cwd,
+			sessionId: record.sessionId,
+		})),
+		{ title },
+	);
+	if (!selected) return undefined;
+	return vscode.Uri.from({ scheme: "pi-harness", path: `/${selected.sessionId}` });
+}
+
+async function generateSessionTitle(hub: PiHub, item?: vscode.ChatSessionItem): Promise<void> {
+	const resource = await pickSavedSessionResource(hub, item, "选择需要生成标题的 Pi 会话");
+	if (!resource) return;
+	if (!vscode.workspace.isTrusted) throw new Error("工作区未受信任，无法生成 Pi 会话标题");
+	const sessionId = parseSessionResource(resource);
+	const location = await savedLocation(hub, sessionId);
+	if (!hub.isWorkspaceFolder(location.cwd)) throw new Error("Pi 会话属于其他工作目录");
+	const preferredModel = vscode.workspace.getConfiguration("piHarness").get<string>("autoTitleModel", "").trim();
+	const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "正在生成 Pi 会话标题" }, async () => {
+		const session = await hub.session(location);
+		if (session.isBusy) {
+			throw new Error("Pi 正在运行本轮任务，请在本轮结束后再生成标题");
+		}
+		const wasRunning = session.isRunning;
+		try {
+			await session.ensureWritePermission();
+		} catch (error) {
+			if (error instanceof CancelledByUser) {
+				return undefined;
+			}
+			throw error;
+		}
+		await session.requireRecoveryCompleted();
+		await session.ensureStarted();
+		try {
+			return await session.generateTitle({
+				...(preferredModel.length > 0 ? { preferredModel } : {}),
+				force: true,
+			});
+		} finally {
+			if (!wasRunning && hub.inputSubscriptionCount(sessionId) === 0 && !session.isBusy) {
+				await session.shutdown().catch(() => undefined);
+			}
+		}
+	});
+	if (result === undefined) {
+		return;
+	}
+	if (result.title) {
+		hub.log(`[会话 ${sessionId.slice(0, 8)}] 手动生成标题：${result.title}${result.model ? `（${result.model}）` : ""}`);
+		hub.setTitle(sessionId, result.title);
+		hub.notifyChanged(sessionId);
+		return;
+	}
+	if (result.skipped === "empty-conversation") {
+		throw new Error("这个 Pi 会话还没有可用于生成标题的对话内容");
+	}
+	if (result.skipped === "no-model") {
+		throw new Error("没有可用的 Pi 模型用于生成标题");
+	}
+	throw new Error("模型没有返回有效的会话标题");
+}
+
 /** confirmed 由其他命令或测试直接传入；从菜单执行时弹出确认对话框 */
 async function deleteSession(hub: PiHub, list: SessionList, item: vscode.ChatSessionItem | undefined, confirmed: boolean): Promise<void> {
 	const sessionId = itemSessionId(item);
@@ -156,16 +228,8 @@ async function continueInTerminal(hub: PiHub, list: SessionList, item: vscode.Ch
 }
 
 async function reloadSession(hub: PiHub, item?: vscode.ChatSessionItem): Promise<void> {
-	let resource = item?.resource ?? vscode.window.activeChatPanelSessionResource;
-	if (!resource || resource.scheme !== "pi-harness" || isUntitledResource(resource)) {
-		const records = await hub.listSessions();
-		const selected = await vscode.window.showQuickPick(records.map((record) => ({
-			label: hub.title(record.sessionId) ?? record.name ?? record.firstMessage ?? record.sessionId,
-			description: record.cwd, sessionId: record.sessionId,
-		})), { title: "选择需要重新加载的 Pi 会话" });
-		if (!selected) return;
-		resource = vscode.Uri.from({ scheme: "pi-harness", path: `/${selected.sessionId}` });
-	}
+	const resource = await pickSavedSessionResource(hub, item, "选择需要重新加载的 Pi 会话");
+	if (!resource) return;
 	if (!vscode.workspace.isTrusted) throw new Error("工作区未受信任，无法重新加载 Pi 会话");
 	const sessionId = parseSessionResource(resource);
 	let location = await hub.locate(sessionId);
@@ -278,6 +342,10 @@ export function registerCommands(hub: PiHub, list: SessionList): vscode.Disposab
 		vscode.commands.registerCommand(
 			"piHarness.renameSession",
 			guard(hub, "重命名 Pi 会话", (item?: vscode.ChatSessionItem, name?: unknown) => renameSession(hub, list, item, typeof name === "string" ? name : undefined)),
+		),
+		vscode.commands.registerCommand(
+			"piHarness.generateTitle",
+			guard(hub, "生成 Pi 会话标题", (item?: vscode.ChatSessionItem) => generateSessionTitle(hub, item)),
 		),
 		vscode.commands.registerCommand(
 			"piHarness.deleteSession",
