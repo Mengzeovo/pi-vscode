@@ -1,5 +1,32 @@
 # 更新记录
 
+## 0.2.8 — 2026-12-15
+
+- 修复已完成 Pi 会话在 Chat 标题栏“按名称搜索代理会话”下拉列表中残留 `[运行中]` 前缀及悬停 `状态：运行中` 的问题（`sessionIndicator.ts`、`sessionList.ts`、`commands.ts`）：
+  - 根因：VS Code `MainThreadChatSessionItemController.addOrUpdateItem` 在写入新条目之前先调用 `setSessionTitle` 触发同步重入的 `tryUpdateItemForModel`；同时非空字符串 `description` 会被转换为 `MarkdownString` 且 `MainThreadChatSessionItem.isEqual` 对 `description` 使用引用相等（`===`），导致重入调用始终判定旧项不相等并在 `await` 后将 `_items` 覆写回带 `[运行中]` 的旧状态。
+  - 将 `ChatSessionItem.description` 保持为 `undefined`（细化状态保留在 `detail`、`tooltip` 与底部状态栏中），改用新建条目后经 `controller.items.add` 单次原子提交，并在 `label` 变化后追加延时确认重发（150ms / 600ms / 1800ms）以兜底与模型状态切换并发的重入竞争；`piHarness.refreshSessions` 支持强制重发。
+  - 更新 `sessionIndicator.test.ts` 单元测试并新增 `test/ui-suite/04-session-status.test.ts` 端到端 UI 回归测试，覆盖新会话完成及后续多轮含文件修改结束后下拉列表与顶部标题栏状态收敛。
+
+## 0.2.7 — 2026-12-10
+
+- 新增会话运行状态指示（`sessionIndicator.ts`、`sessionList.ts`）：
+  - 在 `ChatSessionItem.label` 前显示纯文本状态前缀（`[运行中] `、`[等待输入] `、`[失败] `，已完成/空闲保持原标题），使 Chat 标题栏代理会话下拉选择器直接可见每个会话的当前状态。
+  - 同步完善 `status`（`InProgress` / `NeedsInput` / `Failed` / `Completed`）、`description`（细化到 `运行中`、`等待输入`、`正在重载`、`正在压缩`、`正在加载`、`重载失败`、`等待恢复`、`失败`）、`tooltip`（附带清洗截断后的错误详情）与 `timing`（运行期间记录 `lastRequestStarted` 且不写入 `lastRequestEnded`），并修复新建 `pending` 会话刷新时状态被重置为已完成的问题。
+  - `PiSession`、`ExtensionUiBridge` 与 `PiHub` 实时追踪请求生命周期、交互等待（`questionCarousel` 及扩展 UI 对话框）、`/reload`、`/compact` 与错误信息，通过 `onDidChangeState` 零延迟同步更新条目，并对 2 秒后台心跳快照做变更比对减少冗余刷新。
+  - `renameSession`、`deleteSession` 与 `continueInTerminal` 命令剥离状态前缀以使用干净标题，`reloadSession` 自动清除旧错误状态。
+- 底部状态栏 **Pi** 按钮（`StatusController`、`statusSummary.ts`）动态汇总活跃会话数与状态，分别以旋转/警告/错误图标与对应警告/错误背景色提示运行中、等待输入、异常及正在清理状态，全部空闲时恢复简洁 `Pi`；`BackendRegistry.create()` 创建后立即发布一次进程快照。
+- 新增 `sessionIndicator.test.ts` 单元测试覆盖状态呈现、前缀剥离、`timingEqual` 与状态栏摘要逻辑。
+
+## 0.2.6 — 2026-12-07
+
+- 支持在 Pi 会话运行期间并行分叉（点击“从此处派生”或执行 `/fork`）：
+  - 原会话继续运行不被中止，分叉出的新会话可立即在同一共享后台中并行执行。
+  - 新增纯只读快照分叉（`branchedSnapshot.ts`）：原会话运行中时直接只读解析 `.jsonl` 并在内存中生成分叉树，以独占方式（`wx`）写入新会话文件，不修改正在追加的原文件；无参 `/fork` 自动截断在当前未完成轮次之前，避免带入悬空 `toolCall`。
+  - 在 `PiSession` 中保留运行中轮次的内存请求记录与起始条目 ID，点击正在运行的请求也能准确还原原输入与附件，且不会将其误判为终端轮次。
+  - 运行中分叉只分叉对话历史、不恢复工作区文件，避免与并行运行的原会话发生文件竞争。
+- 修复点击“从此处派生”失败时被 VS Code 检查点工具条静默吞错、表现为“点了没反应”的问题：`ForkService.fork()` 捕获非取消异常后统一写入 `Pi Harness` 输出日志并弹出错误通知，用户主动取消确认框仍保持静默。
+- 新增只读快照分叉单元测试、分叉失败通知 UI 回归测试及运行中并行分叉端到端 UI 测试。
+
 ## 0.2.5 — 2026-11-25
 
 - 消除 `compat/pi-token-usage` 启动期的全盘历史 `.jsonl` 同步扫描与瞬时内存尖峰：在 `catalogOnly` 目录轻模式下跳过激活；将 `session_start`、`turn_end` 与 `/usage footer` 页脚刷新的扫描窗口限定为当日修改的会话文件；`/usage` 各类统计命令仍保持全量历史扫描与准确汇总。

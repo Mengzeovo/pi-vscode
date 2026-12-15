@@ -25,53 +25,64 @@ export class PiParticipant {
 		if (!sessionContext) {
 			return errorResult("Pi 只能在 Pi 会话中使用：请在新建聊天中选择 Pi。");
 		}
-		if (!vscode.workspace.isTrusted) {
-			return errorResult("工作区未受信任，Pi 不会启动。");
-		}
 		const sessionId = parseSessionResource(sessionContext.chatSessionItem.resource);
-		// 工作目录取自 VS Code 为该会话保存的选项值；选项组的条目由所有 Pi 会话共用
-		const values = valuesFromOptions(sessionContext.initialSessionOptions);
-		const location = await this.locationFor(sessionId, values.get(FOLDER_GROUP));
-		if (!existsSync(location.cwd)) {
-			return errorResult(`会话的工作目录 ${location.cwd} 已不存在，只能查看历史。`);
+		const fail = (message: string, level = vscode.ChatErrorLevel.Error): vscode.ChatResult => {
+			if (level !== vscode.ChatErrorLevel.Info) {
+				this.hub.setSessionError(sessionId, message);
+			}
+			return errorResult(message, level);
+		};
+		this.hub.clearSessionError(sessionId);
+		if (!vscode.workspace.isTrusted) {
+			return fail("工作区未受信任，Pi 不会启动。");
 		}
-		if (!this.hub.isWorkspaceFolder(location.cwd)) {
-			return errorResult(`会话属于 ${location.cwd}，与当前打开的工作区不符，只能查看历史。`);
-		}
-		const session = await this.hub.session(location);
+		this.hub.beginRequest(sessionId);
 		try {
-			await session.ensureWritePermission();
-		} catch (error) {
-			if (error instanceof CancelledByUser) {
-				return errorResult("已取消，会话保持只读。", vscode.ChatErrorLevel.Info);
+			// 工作目录取自 VS Code 为该会话保存的选项值；选项组的条目由所有 Pi 会话共用
+			const values = valuesFromOptions(sessionContext.initialSessionOptions);
+			const location = await this.locationFor(sessionId, values.get(FOLDER_GROUP));
+			if (!existsSync(location.cwd)) {
+				return fail(`会话的工作目录 ${location.cwd} 已不存在，只能查看历史。`);
 			}
-			throw error;
-		}
-		if (request.command === "reload") {
-			stream.progress(session.isBusy ? "等待当前执行结束后重新加载 Pi 会话" : "正在重新加载 Pi 会话");
-			await session.reload();
-			stream.markdown("Pi 会话资源已重新加载。");
-			this.customizations.refresh();
+			if (!this.hub.isWorkspaceFolder(location.cwd)) {
+				return fail(`会话属于 ${location.cwd}，与当前打开的工作区不符，只能查看历史。`);
+			}
+			const session = await this.hub.session(location);
+			try {
+				await session.ensureWritePermission();
+			} catch (error) {
+				if (error instanceof CancelledByUser) {
+					return errorResult("已取消，会话保持只读。", vscode.ChatErrorLevel.Info);
+				}
+				throw error;
+			}
+			if (request.command === "reload") {
+				stream.progress(session.isBusy ? "等待当前执行结束后重新加载 Pi 会话" : "正在重新加载 Pi 会话");
+				await session.reload();
+				stream.markdown("Pi 会话资源已重新加载。");
+				this.customizations.refresh();
+				this.hub.clearSessionError(sessionId);
+				this.hub.notifyChanged(sessionId);
+				return {};
+			}
+			await session.ensureStarted();
 			this.hub.notifyChanged(sessionId);
-			return {};
-		}
-		await session.ensureStarted();
-		this.hub.notifyChanged(sessionId);
-		if (request.command === "compact") {
-			await session.compact(stream);
-			return {};
-		}
-		const selection = selectionFromRequest(request);
-		const skillRequest = await this.customizations.consumeSkillRequest(sessionContext.chatSessionItem.resource, request, token);
-		const requestContext = await buildRequestContext(request, skillRequest.excludedReferenceIds);
-		let promptText = composePrompt(skillRequest.prompt, requestContext.contextBlock);
-		if (await session.isExtensionCommand(skillRequest.prompt)) {
-			if (requestContext.references.length > 0) {
-				return errorResult("Pi 扩展命令不接收附件，请去掉附件后重新发送。");
+			if (request.command === "compact") {
+				await session.compact(stream);
+				this.hub.clearSessionError(sessionId);
+				return {};
 			}
-			promptText = skillRequest.prompt;
-		}
-		const input: PromptInput = await session.applyRecoveryInput({
+			const selection = selectionFromRequest(request);
+			const skillRequest = await this.customizations.consumeSkillRequest(sessionContext.chatSessionItem.resource, request, token);
+			const requestContext = await buildRequestContext(request, skillRequest.excludedReferenceIds);
+			let promptText = composePrompt(skillRequest.prompt, requestContext.contextBlock);
+			if (await session.isExtensionCommand(skillRequest.prompt)) {
+				if (requestContext.references.length > 0) {
+					return fail("Pi 扩展命令不接收附件，请去掉附件后重新发送。");
+				}
+				promptText = skillRequest.prompt;
+			}
+			const input: PromptInput = await session.applyRecoveryInput({
 				requestId: request.id,
 				promptText,
 				userText: request.prompt,
@@ -81,20 +92,28 @@ export class PiParticipant {
 				images: requestContext.images,
 				enabledCopilotTools: enabledCopilotTools(request),
 				selection,
-		});
-		await this.alignWithVsCodeHistory(session, location, context.history, input);
-		const outcome = await session.runPrompt(
-			input,
-			context,
-			stream,
-			token,
-			request.toolInvocationToken,
-		);
-		this.hub.notifyChanged(sessionId);
-		if (outcome.error !== undefined) {
-			return errorResult(outcome.error);
+			});
+			await this.alignWithVsCodeHistory(session, location, context.history, input);
+			const outcome = await session.runPrompt(
+				input,
+				context,
+				stream,
+				token,
+				request.toolInvocationToken,
+			);
+			this.hub.notifyChanged(sessionId);
+			if (outcome.error !== undefined) {
+				return fail(outcome.error);
+			}
+			this.hub.clearSessionError(sessionId);
+			return {};
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			this.hub.setSessionError(sessionId, message);
+			throw error;
+		} finally {
+			this.hub.endRequest(sessionId);
 		}
-		return {};
 	};
 
 	/**

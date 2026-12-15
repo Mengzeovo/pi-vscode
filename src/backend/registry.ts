@@ -103,6 +103,7 @@ export class BackendRegistry {
 		theme.initTheme();
 		const json = await import(pathToFileURL(join(options.packageDir, "dist", "modes", "json-event.js")).href) as { toJsonEvent(event: AgentSessionEvent): JsonAgentSessionEvent };
 		const registry = new BackendRegistry(factory, transport, theme.theme, json.toJsonEvent);
+		registry.publishProcess();
 		registry.intervals.push(setInterval(() => registry.publishProcess(), 2_000), setInterval(() => void registry.trim().catch((error) => console.error(message(error))), 30_000));
 		for (const timer of registry.intervals) timer.unref();
 		return registry;

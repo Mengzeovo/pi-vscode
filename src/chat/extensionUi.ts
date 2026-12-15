@@ -11,6 +11,7 @@ export interface ExtensionUiHost {
 	readonly setTitle: (title: string) => void;
 	readonly sessionLabel: () => string;
 	readonly logDiagnostic?: (message: string) => void;
+	readonly onPendingChanged?: () => void;
 }
 
 const YES = "是";
@@ -38,6 +39,10 @@ export class ExtensionUiBridge implements vscode.Disposable {
 	private readonly pending = new Map<string, vscode.CancellationTokenSource>();
 
 	constructor(private readonly host: ExtensionUiHost) {}
+
+	get hasPending(): boolean {
+		return this.pending.size > 0;
+	}
 
 	handle(request: RpcExtensionUIRequest): void {
 		switch (request.method) {
@@ -74,11 +79,15 @@ export class ExtensionUiBridge implements vscode.Disposable {
 
 	/** 请求被取消时，尚未回答的对话框回复 cancelled */
 	cancelPending(notify = true): void {
+		const hadPending = this.pending.size > 0;
 		for (const [id, source] of this.pending) {
 			source.cancel();
 			if (notify) void this.host.respond(cancelled(id));
 		}
 		this.pending.clear();
+		if (hadPending) {
+			this.host.onPendingChanged?.();
+		}
 	}
 
 	dispose(): void {
@@ -95,6 +104,7 @@ export class ExtensionUiBridge implements vscode.Disposable {
 	private async handleDialog(request: DialogRequest): Promise<void> {
 		const source = new vscode.CancellationTokenSource();
 		this.pending.set(request.id, source);
+		this.host.onPendingChanged?.();
 		const timeout = "timeout" in request && request.timeout !== undefined ? setTimeout(() => source.cancel(), request.timeout) : undefined;
 		try {
 			const participant = this.host.participantStream();
@@ -105,9 +115,13 @@ export class ExtensionUiBridge implements vscode.Disposable {
 					? await this.askInChat(request, participant.stream)
 					: await this.askWithQuickInput(request, source.token);
 			if (this.pending.delete(request.id)) {
+				this.host.onPendingChanged?.();
 				await this.host.respond(response);
 			}
 		} finally {
+			if (this.pending.delete(request.id)) {
+				this.host.onPendingChanged?.();
+			}
 			if (timeout !== undefined) {
 				clearTimeout(timeout);
 			}

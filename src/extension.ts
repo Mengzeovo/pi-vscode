@@ -9,6 +9,7 @@ import { PiCustomizationProvider } from "./chat/customizationProvider";
 import { StatusController } from "./chat/statusController";
 import { ForkService } from "./fork/forkService";
 import { PiHub } from "./session/hub";
+import { buildSessionPresentation } from "./sessions/sessionIndicator";
 import { SessionList } from "./sessions/sessionList";
 import { parseSessionResource, SESSION_TYPE, sessionResource } from "./sessions/sessionUri";
 
@@ -73,9 +74,12 @@ export function activate(context: vscode.ExtensionContext): PiHarnessApi {
 		}
 		const created = Date.now();
 		hub.addPending({ sessionId, label, created, cwd });
-		const item = controller.createChatSessionItem(sessionResource(sessionId), label);
-		item.timing = { created };
+		const presentation = buildSessionPresentation(label, { pending: true, created, lastRequestStarted: created });
+		const item = controller.createChatSessionItem(sessionResource(sessionId), presentation.label);
+		item.timing = presentation.timing;
 		item.status = vscode.ChatSessionStatus.InProgress;
+		item.description = presentation.description;
+		item.tooltip = presentation.tooltip;
 		return item;
 	};
 	controller.forkHandler = (resource, request) => fork.fork(resource, request);

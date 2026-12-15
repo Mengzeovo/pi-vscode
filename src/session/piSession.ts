@@ -17,6 +17,7 @@ import {
 	FileWaitForIdle,
 	RecordRequest,
 	type ReferenceRecord,
+	type RequestEntryData,
 	SetTurnTools,
 } from "../../shared/protocol";
 import { ExtensionUiBridge } from "../chat/extensionUi";
@@ -31,6 +32,8 @@ import type { PiRuntime } from "../pi/piRuntime";
 import { type PiProcessExit } from "../pi/rpcProcess";
 import { BackendSessionChannel, type SharedBackendClient } from "../pi/sharedBackend";
 import { OperationStore, type OwnershipRecord, type RestoreOperation } from "../backend/operationStore";
+import type { BackendSessionSnapshot } from "../backend/protocol";
+import type { SessionOperationKind } from "../sessions/sessionIndicator";
 import { availableCopilotTools, invokeCopilotTool } from "../tools/copilotTools";
 import { findDefinitions, findReferences, readDiagnostics } from "../tools/editorTools";
 import { Deferred, delay } from "../util/deferred";
@@ -64,6 +67,8 @@ export interface SessionServices {
 	readonly onReleased: (sessionId: string) => void;
 	/** Pi 写入会话文件后通知（用于刷新列表） */
 	readonly onSessionFile: (location: SessionLocation) => void;
+	/** 会话运行/等待/错误状态变化时立即通知 */
+	readonly onStateChange?: (sessionId: string) => void;
 	readonly hasSubscriptions: () => boolean;
 }
 
@@ -127,10 +132,18 @@ export class PiSession implements vscode.Disposable {
 	private readonly ui: ExtensionUiBridge;
 	readonly fileGate: FileGate;
 	readonly requestEntries = new Map<string, string>();
+	readonly requestRecords = new Map<string, RequestEntryData>();
+	private readonly recordingPromises = new Set<Promise<void>>();
+	private activeTurnEntryId: string | undefined;
 	private appliedSelection: string | undefined;
 	private idleWaiters: Array<() => void> = [];
 	private contentReleased = false;
 	private pendingChatDialogs = 0;
+	private operation: SessionOperationKind | undefined;
+	private lastError: string | undefined;
+	private lastRequestStartedAt: number | undefined;
+	private lastRequestEndedAt: number | undefined;
+	private lastSnapshotKey: string | undefined;
 	private starting: Promise<void> | undefined;
 	private ready = false;
 	private recoveryDraft: RestoreOperation | undefined;
@@ -159,10 +172,12 @@ export class PiSession implements vscode.Disposable {
 						...binding.stream,
 						questionCarousel: async (questions: vscode.ChatQuestion[], allowSkip?: boolean) => {
 							this.pendingChatDialogs++;
+							this.notifyStateChange();
 							try {
 								return await binding.stream.questionCarousel(questions, allowSkip);
 							} finally {
 								this.pendingChatDialogs--;
+								this.notifyStateChange();
 							}
 						},
 					} as vscode.ChatResponseStream,
@@ -173,11 +188,60 @@ export class PiSession implements vscode.Disposable {
 			setTitle: (title) => services.onTitle(location.sessionId, title),
 			sessionLabel: () => `Pi ${location.sessionId.slice(0, 8)}`,
 			logDiagnostic: (message) => services.log(`[会话 ${location.sessionId.slice(0, 8)}] ${message}`),
+			onPendingChanged: () => this.notifyStateChange(),
 		});
+	}
+
+	private notifyStateChange(): void {
+		this.services.onStateChange?.(this.location.sessionId);
 	}
 
 	get isBusy(): boolean {
 		return this.busy;
+	}
+
+	get isWaitingForInput(): boolean {
+		const snapshot = this.process?.snapshot;
+		return this.pendingChatDialogs > 0
+			|| this.ui.hasPending
+			|| snapshot?.state === "waiting"
+			|| (snapshot?.pendingInteractions ?? 0) > 0;
+	}
+
+	get activeOperation(): SessionOperationKind | undefined {
+		return this.operation;
+	}
+
+	get backendState(): BackendSessionSnapshot["state"] | undefined {
+		return this.process?.snapshot?.state;
+	}
+
+	get backendError(): string | undefined {
+		return this.process?.snapshot?.error;
+	}
+
+	get errorMessage(): string | undefined {
+		return this.lastError;
+	}
+
+	get lastRequestStarted(): number | undefined {
+		return this.lastRequestStartedAt;
+	}
+
+	get lastRequestEnded(): number | undefined {
+		return this.lastRequestEndedAt;
+	}
+
+	/** 当前正在运行的这一轮对话起始用户消息条目 ID；仅在运行中有效 */
+	get activeTurnUserEntryId(): string | undefined {
+		return this.busy ? this.activeTurnEntryId : undefined;
+	}
+
+	/** 等待当前进行中的请求记录 IPC 完成，避免刚发送请求时分叉读取不到条目映射 */
+	async waitForRequestRecords(): Promise<void> {
+		if (this.recordingPromises.size > 0) {
+			await Promise.allSettled([...this.recordingPromises]);
+		}
 	}
 
 	get isRunning(): boolean {
@@ -249,6 +313,7 @@ export class PiSession implements vscode.Disposable {
 		);
 		this.ipc = ipc;
 		this.appliedSelection = undefined;
+		this.lastSnapshotKey = undefined;
 		const startupSubscription = `startup:${randomUUID()}`;
 		const viewSubscription = `view:${this.location.sessionId}`;
 		let openingChannel: BackendSessionChannel | undefined;
@@ -266,8 +331,27 @@ export class PiSession implements vscode.Disposable {
 					channel.onExtensionUiRequest((request) => this.ui.handle(request)),
 					channel.onExit((exit) => this.onExit(channel, exit)),
 					channel.onSnapshot((snapshot) => {
+						const wasBusy = this.busy;
 						this.busy = snapshot.busy;
-						this.services.onSessionFile(this.location);
+						if (snapshot.busy && (!wasBusy || this.lastRequestStartedAt === undefined)) {
+							this.lastRequestStartedAt = Date.now();
+							this.lastRequestEndedAt = undefined;
+						}
+						if (!snapshot.busy) {
+							this.activeTurnEntryId = undefined;
+							if (wasBusy) {
+								this.lastRequestEndedAt = Date.now();
+							}
+						}
+						const key = `${snapshot.busy}|${snapshot.state}|${snapshot.pendingInteractions}|${snapshot.error ?? ""}`;
+						if (key !== this.lastSnapshotKey) {
+							const first = this.lastSnapshotKey === undefined;
+							this.lastSnapshotKey = key;
+							this.notifyStateChange();
+							if (first || wasBusy !== snapshot.busy) {
+								this.services.onSessionFile(this.location);
+							}
+						}
 					}),
 				];
 			});
@@ -389,19 +473,30 @@ export class PiSession implements vscode.Disposable {
 				this.pending.push({ requestId: input.requestId, userText: input.userText, references: input.references, mode: "first", expectedText: undefined });
 				this.attach(binding);
 				this.busy = true;
+				this.lastError = undefined;
+				this.lastRequestStartedAt = Date.now();
+				this.lastRequestEndedAt = undefined;
+				this.notifyStateChange();
 				let disposition: string;
 				try {
 					disposition = (await process.send({ type: "prompt", message: input.promptText, images: [...input.images] }, input.requestId, { userText: input.userText, contextBlock: input.contextBlock, references: input.references })).disposition;
 				} catch (error) {
 					this.busy = false;
+					this.activeTurnEntryId = undefined;
+					this.lastRequestEndedAt = Date.now();
+					this.lastError = error instanceof Error ? error.message : String(error);
 					this.removePending(input.requestId);
 					this.detach(binding);
+					this.notifyStateChange();
 					throw error;
 				}
 				if (disposition === "handled") {
 					this.busy = false;
+					this.activeTurnEntryId = undefined;
+					this.lastRequestEndedAt = Date.now();
 					this.removePending(input.requestId);
 					this.detach(binding);
+					this.notifyStateChange();
 					this.services.onSessionFile(this.location);
 					return { aborted: false, error: undefined, interrupted: false };
 				}
@@ -521,9 +616,17 @@ export class PiSession implements vscode.Disposable {
 
 	private onEvent(event: JsonAgentSessionEvent): void {
 		switch (event.type) {
-			case "agent_start":
+			case "agent_start": {
+				const wasBusy = this.busy;
 				this.busy = true;
+				this.lastError = undefined;
+				if (!wasBusy || this.lastRequestStartedAt === undefined) {
+					this.lastRequestStartedAt = Date.now();
+				}
+				this.lastRequestEndedAt = undefined;
+				this.notifyStateChange();
 				break;
+			}
 			case "queue_update":
 				this.onQueueUpdate(event.steering);
 				break;
@@ -545,10 +648,13 @@ export class PiSession implements vscode.Disposable {
 		}
 		if (event.type === "agent_settled") {
 			this.busy = false;
+			this.activeTurnEntryId = undefined;
 			this.discardUntilSettled = false;
 			this.unpersisted = [];
+			this.lastRequestEndedAt = Date.now();
 			const binding = this.binding;
 			const outcome: RunOutcome = { aborted: event.aborted, error: this.renderer?.error, interrupted: false };
+			this.lastError = outcome.error;
 			this.renderer = undefined;
 			this.buffered = [];
 			if (binding) {
@@ -560,6 +666,7 @@ export class PiSession implements vscode.Disposable {
 			for (const waiter of waiters) {
 				waiter();
 			}
+			this.notifyStateChange();
 			if (this.location.sessionFile && existsSync(this.location.sessionFile)) {
 				this.services.onSessionFile(this.location);
 			}
@@ -627,7 +734,9 @@ export class PiSession implements vscode.Disposable {
 			return;
 		}
 		const [item] = this.pending.splice(index, 1);
-		void this.recordRequest(item, text);
+		const recording = this.recordRequest(item, text);
+		this.recordingPromises.add(recording);
+		void recording.finally(() => this.recordingPromises.delete(recording));
 	}
 
 	private async recordRequest(item: PendingRequest, messageText: string): Promise<void> {
@@ -640,6 +749,15 @@ export class PiSession implements vscode.Disposable {
 				references: item.references,
 			});
 			this.requestEntries.set(item.requestId, result.userEntryId);
+			this.requestRecords.set(result.userEntryId, {
+				requestId: item.requestId,
+				userEntryId: result.userEntryId,
+				userText: item.userText,
+				references: item.references,
+			});
+			if (item.mode === "first" && this.busy) {
+				this.activeTurnEntryId = result.userEntryId;
+			}
 			await this.services.backend.markSubmitted(this.location.sessionId, item.requestId, result.userEntryId);
 			this.recoveryDraft = undefined;
 		} catch (error) {
@@ -659,10 +777,18 @@ export class PiSession implements vscode.Disposable {
 		this.exitSubscriptions = [];
 		this.process = undefined;
 		this.ready = false;
+		this.lastSnapshotKey = undefined;
 		const wasBusy = this.busy;
 		this.busy = false;
+		this.activeTurnEntryId = undefined;
 		const binding = this.binding;
 		this.binding = undefined;
+		if (wasBusy) {
+			this.lastRequestEndedAt = Date.now();
+			if (!binding?.token.isCancellationRequested) {
+				this.lastError = "Pi 进程已退出，本轮中断";
+			}
+		}
 		this.renderer = undefined;
 		this.buffered = [];
 		this.unpersisted = [];
@@ -719,8 +845,11 @@ export class PiSession implements vscode.Disposable {
 		});
 		if (operation.stage !== "restored" && operation.stage !== "completed") throw new Error(operation.error ?? "Pi 文件恢复尚未完成");
 		this.busy = false;
+		this.activeTurnEntryId = undefined;
+		this.lastError = undefined;
 		this.renderer = undefined; this.buffered = []; this.unpersisted = [];
 		this.pending.length = 0; this.lastSteering = [];
+		this.notifyStateChange();
 		this.services.onSessionFile(this.location);
 	}
 
@@ -822,13 +951,26 @@ export class PiSession implements vscode.Disposable {
 	}
 
 	async reload(): Promise<void> {
-		await this.ensureWritePermission();
-		await this.requireRecoveryCompleted();
-		await this.starting;
-		if (!this.process || this.process.hasExited) await this.ensureStarted();
-		else { await this.requireProcess().reload(); this.ready = true; }
-		this.appliedSelection = undefined;
-		this.services.onSessionFile(this.location);
+		this.operation = "reloading";
+		this.lastError = undefined;
+		this.notifyStateChange();
+		try {
+			await this.ensureWritePermission();
+			await this.requireRecoveryCompleted();
+			await this.starting;
+			if (!this.process || this.process.hasExited) await this.ensureStarted();
+			else { await this.requireProcess().reload(); this.ready = true; }
+			this.appliedSelection = undefined;
+			this.services.onSessionFile(this.location);
+		} catch (error) {
+			if (!(error instanceof CancelledByUser)) {
+				this.lastError = error instanceof Error ? error.message : String(error);
+			}
+			throw error;
+		} finally {
+			this.operation = undefined;
+			this.notifyStateChange();
+		}
 	}
 
 	/** 通过运行中的 Pi 进程写入会话名称 */
@@ -840,10 +982,21 @@ export class PiSession implements vscode.Disposable {
 		if (this.busy) {
 			throw new Error("Pi 正在运行。压缩上下文会先中止当前任务，请在本轮结束后再执行 /compact。");
 		}
-		stream.progress("Pi 正在压缩上下文");
-		const result = await this.requireProcess().send({ type: "compact" });
-		stream.markdown(`已压缩上下文：${result.tokensBefore} 个 token 之前的内容改为摘要。`);
-		this.services.onSessionFile(this.location);
+		this.operation = "compacting";
+		this.lastError = undefined;
+		this.notifyStateChange();
+		try {
+			stream.progress("Pi 正在压缩上下文");
+			const result = await this.requireProcess().send({ type: "compact" });
+			stream.markdown(`已压缩上下文：${result.tokensBefore} 个 token 之前的内容改为摘要。`);
+			this.services.onSessionFile(this.location);
+		} catch (error) {
+			this.lastError = error instanceof Error ? error.message : String(error);
+			throw error;
+		} finally {
+			this.operation = undefined;
+			this.notifyStateChange();
+		}
 	}
 
 	/** 释放当前会话，窗口后台继续服务其他会话。 */

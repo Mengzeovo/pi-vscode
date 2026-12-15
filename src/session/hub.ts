@@ -57,6 +57,8 @@ export class PiHub implements vscode.Disposable {
 	private choicesPromise: Promise<ModelChoices> | undefined;
 	private stateUpdates: Promise<void> = Promise.resolve();
 	private readonly titles = new Map<string, string>();
+	private readonly sessionErrors = new Map<string, string>();
+	private readonly activeRequests = new Map<string, { count: number; startedAt: number }>();
 	private readonly shownEntries = new Map<string, Set<string>>();
 	private readonly createdHere = new Set<string>();
 	/** 本窗口新建的会话 ID，按创建顺序排列 */
@@ -72,6 +74,9 @@ export class PiHub implements vscode.Disposable {
 	private readonly changed = new vscode.EventEmitter<string | undefined>();
 	/** 会话列表或某个会话的标题、状态变化；参数为会话 ID，undefined 表示整个列表 */
 	readonly onDidChange = this.changed.event;
+	private readonly stateChanged = new vscode.EventEmitter<string>();
+	/** 单个会话的运行、等待或错误状态变化（用于立即刷新当前会话条目） */
+	readonly onDidChangeState = this.stateChanged.event;
 	private readonly choicesChanged = new vscode.EventEmitter<void>();
 	/** 模型合集重新读取之后触发 */
 	readonly onDidChangeChoices = this.choicesChanged.event;
@@ -314,6 +319,7 @@ export class PiHub implements vscode.Disposable {
 		const location: SessionLocation = { sessionId, cwd, sessionDir: await catalog.sessionDirFor(cwd), sessionFile: undefined };
 		this.locations.set(sessionId, location);
 		this.pending.delete(sessionId);
+		this.sessionErrors.delete(sessionId);
 		this.createdHere.add(sessionId);
 		return location;
 	}
@@ -365,6 +371,9 @@ export class PiHub implements vscode.Disposable {
 					void this.rememberSnapshotSession(updated.sessionFile);
 					this.changed.fire(updated.sessionId);
 				},
+				onStateChange: (sessionId) => {
+					this.stateChanged.fire(sessionId);
+				},
 				hasSubscriptions: () => this.inputSubscriptionCount(location.sessionId) > 0,
 			},
 			this.createdHere.has(location.sessionId),
@@ -379,6 +388,56 @@ export class PiHub implements vscode.Disposable {
 
 	setTitle(sessionId: string, title: string): void {
 		this.titles.set(sessionId, title);
+	}
+
+	sessionError(sessionId: string): string | undefined {
+		return this.sessionErrors.get(sessionId);
+	}
+
+	setSessionError(sessionId: string, message: string): void {
+		if (this.sessionErrors.get(sessionId) === message) {
+			return;
+		}
+		this.sessionErrors.set(sessionId, message);
+		this.stateChanged.fire(sessionId);
+	}
+
+	clearSessionError(sessionId: string): void {
+		if (!this.sessionErrors.delete(sessionId)) {
+			return;
+		}
+		this.stateChanged.fire(sessionId);
+	}
+
+	beginRequest(sessionId: string): void {
+		const current = this.activeRequests.get(sessionId);
+		if (current) {
+			current.count++;
+		} else {
+			this.activeRequests.set(sessionId, { count: 1, startedAt: Date.now() });
+		}
+		this.stateChanged.fire(sessionId);
+	}
+
+	endRequest(sessionId: string): void {
+		const current = this.activeRequests.get(sessionId);
+		if (!current) {
+			return;
+		}
+		if (current.count <= 1) {
+			this.activeRequests.delete(sessionId);
+		} else {
+			current.count--;
+		}
+		this.stateChanged.fire(sessionId);
+	}
+
+	isRequestActive(sessionId: string): boolean {
+		return (this.activeRequests.get(sessionId)?.count ?? 0) > 0;
+	}
+
+	requestStartedAt(sessionId: string): number | undefined {
+		return this.activeRequests.get(sessionId)?.startedAt;
 	}
 
 	/** 记录本窗口向 VS Code 显示过的用户消息条目；只有这些请求可能被 VS Code 的编辑请求移除 */
@@ -536,6 +595,8 @@ export class PiHub implements vscode.Disposable {
 		this.locations.delete(sessionId);
 		this.pending.delete(sessionId);
 		this.titles.delete(sessionId);
+		this.sessionErrors.delete(sessionId);
+		this.activeRequests.delete(sessionId);
 	}
 
 	notifyChanged(sessionId?: string): void {
@@ -559,6 +620,7 @@ export class PiHub implements vscode.Disposable {
 			session.dispose();
 		}
 		this.changed.dispose();
+		this.stateChanged.dispose();
 		this.choicesChanged.dispose();
 		this.backendChanged.dispose();
 		for (const unsubscribe of this.backendSubscriptions) unsubscribe();

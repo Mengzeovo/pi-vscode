@@ -9,8 +9,9 @@ import { userMessageText } from "../chat/historyRenderer";
 import { sha256 } from "../edits/snapshotStore";
 import { serializeFile } from "../edits/fileIdentity";
 import type { PiHub } from "../session/hub";
-import type { SessionLocation } from "../session/piSession";
+import { CancelledByUser, type PiSession, type SessionLocation } from "../session/piSession";
 import { parseSessionResource, sessionResource } from "../sessions/sessionUri";
+import { createBranchedSessionReadOnly, readSessionSnapshot, safeBusyLeafId } from "./branchedSnapshot";
 
 interface FileRestore {
 	readonly path: string;
@@ -47,8 +48,8 @@ function samePath(left: string, right: string): boolean {
 	return process.platform === "win32" ? resolve(left).toLowerCase() === resolve(right).toLowerCase() : resolve(left) === resolve(right);
 }
 
-function planRestore(branch: readonly SessionEntry[], forkIndex: number): RestorePlan {
-	const requestEntries = new Set<string>();
+function planRestore(branch: readonly SessionEntry[], forkIndex: number, recordedEntries?: Iterable<string>): RestorePlan {
+	const requestEntries = new Set<string>(recordedEntries);
 	for (const entry of branch) {
 		if (entry.type === "custom" && entry.customType === REQUEST_ENTRY_TYPE) {
 			requestEntries.add((entry.data as RequestEntryData).userEntryId);
@@ -87,23 +88,61 @@ export class ForkService {
 	) {}
 
 	async fork(resource: vscode.Uri, request: vscode.ChatRequestTurn2 | undefined): Promise<vscode.ChatSessionItem> {
+		try {
+			return await this.forkSession(resource, request);
+		} catch (error: unknown) {
+			if (error instanceof vscode.CancellationError) {
+				throw error;
+			}
+			if (error instanceof CancelledByUser) {
+				throw new ForkCancelled();
+			}
+			// VS Code 的检查点工具条（MenuId.ChatMessageCheckpoint）不订阅 actionRunner 的错误事件，
+			// forkHandler 抛出的异常会被静默吞掉；在这里记录日志并显示错误通知，再继续抛出让 VS Code 结束运行状态。
+			const message = `分叉 Pi 会话失败：${error instanceof Error ? error.message : String(error)}`;
+			this.hub.log(message);
+			void vscode.window.showErrorMessage(message);
+			throw error;
+		}
+	}
+
+	private async forkSession(resource: vscode.Uri, request: vscode.ChatRequestTurn2 | undefined): Promise<vscode.ChatSessionItem> {
 		const sessionId = parseSessionResource(resource);
 		const location = await this.hub.locate(sessionId);
 		if (!location || location.sessionFile === undefined || !existsSync(location.sessionFile)) {
 			throw new Error("这个 Pi 会话还没有保存的消息，不能分叉");
 		}
 		const session = await this.hub.session(location);
-		if (session.isBusy) {
-			throw new Error("Pi 正在运行本轮任务，请在本轮结束后再分叉");
-		}
 		const sourceFile = location.sessionFile;
-		return session.editFile(() => this.forkLocked(location, sourceFile, session.requestEntries, request));
+		if (session.isBusy) {
+			return this.forkBusy(session, location, sourceFile, request);
+		}
+		return session.editFile(() => this.forkLocked(location, sourceFile, session.requestEntries, session.requestRecords, request, false, undefined));
 	}
 
-	private async forkLocked(location: SessionLocation, sourceFile: string, live: ReadonlyMap<string, string>, request: vscode.ChatRequestTurn2 | undefined): Promise<vscode.ChatSessionItem> {
+	/** 原会话仍在运行时只读分叉对话历史，不修改原会话文件、不中止原会话，也不恢复工作区文件 */
+	private async forkBusy(session: PiSession, location: SessionLocation, sourceFile: string, request: vscode.ChatRequestTurn2 | undefined): Promise<vscode.ChatSessionItem> {
+		if (!session.holdsWritePermission) {
+			throw new Error("当前窗口未持有该 Pi 会话的写入权限，暂时不能在运行中分叉");
+		}
+		await session.requireRecoveryCompleted();
+		await session.waitForRequestRecords();
+		return this.forkLocked(location, sourceFile, session.requestEntries, session.requestRecords, request, true, session.activeTurnUserEntryId);
+	}
+
+	private async forkLocked(
+		location: SessionLocation,
+		sourceFile: string,
+		live: ReadonlyMap<string, string>,
+		liveRecords: ReadonlyMap<string, RequestEntryData>,
+		request: vscode.ChatRequestTurn2 | undefined,
+		busy: boolean,
+		activeTurnUserEntryId: string | undefined,
+	): Promise<vscode.ChatSessionItem> {
 		const runtime = await this.hub.runtime();
-		const manager = runtime.modules.SessionManager.open(sourceFile, location.sessionDir);
-		const branch = manager.getBranch();
+		const snapshot = busy ? await readSessionSnapshot(runtime, location.cwd, sourceFile) : undefined;
+		const manager = snapshot ? undefined : runtime.modules.SessionManager.open(sourceFile, location.sessionDir);
+		const branch = snapshot ? snapshot.branch : manager!.getBranch();
 		let targetLeafId: string | null;
 		let restore: RestorePlan | undefined;
 		let forkPoint: ForkPointPrompt | undefined;
@@ -115,26 +154,37 @@ export class ForkService {
 				throw new Error("这条请求在 Pi 会话的当前分支中没有对应的用户消息，不能作为分叉点");
 			}
 			targetLeafId = entry.parentId;
-			restore = planRestore(branch, forkIndex);
-			const record = branch
-				.filter((candidate) => candidate.type === "custom" && candidate.customType === REQUEST_ENTRY_TYPE)
-				.map((candidate) => (candidate as { data: RequestEntryData }).data)
-				.find((data) => data.userEntryId === entryId);
+			restore = planRestore(branch, forkIndex, live.values());
+			const record =
+				liveRecords.get(entryId) ??
+				branch
+					.filter((candidate) => candidate.type === "custom" && candidate.customType === REQUEST_ENTRY_TYPE)
+					.map((candidate) => (candidate as { data: RequestEntryData }).data)
+					.find((data) => data.userEntryId === entryId);
 			forkPoint = record ? { prompt: record.userText, references: record.references } : { prompt: userMessageText(entry.message.content), references: [] };
 		} else {
-			targetLeafId = manager.getLeafId();
+			targetLeafId = busy ? safeBusyLeafId(branch, activeTurnUserEntryId) : manager!.getLeafId();
 		}
-		const restoreFiles = restore ? await this.confirmRestore(restore) : [];
+		const restoreFiles = restore ? await this.confirmRestore(restore, busy) : [];
 		let forked: SessionLocation;
 		if (targetLeafId === null) {
 			forked = await this.hub.allocate(location.cwd, randomUUID());
 			await this.hub.setParent(forked.sessionId, sourceFile);
+		} else if (snapshot) {
+			const branched = await createBranchedSessionReadOnly(runtime, sourceFile, location.cwd, location.sessionDir, snapshot.entries, targetLeafId);
+			forked = { sessionId: branched.sessionId, cwd: location.cwd, sessionDir: location.sessionDir, sessionFile: branched.sessionFile };
+			if (forked.sessionFile === undefined) {
+				await this.hub.setParent(forked.sessionId, sourceFile);
+			} else {
+				await this.hub.rememberSnapshotSession(forked.sessionFile);
+			}
+			this.hub.register(forked);
 		} else {
-			const forkedFile = manager.createBranchedSession(targetLeafId);
+			const forkedFile = manager!.createBranchedSession(targetLeafId);
 			if (forkedFile === undefined) {
 				throw new Error("Pi 没有创建分叉会话文件");
 			}
-			forked = { sessionId: manager.getSessionId(), cwd: location.cwd, sessionDir: location.sessionDir, sessionFile: existsSync(forkedFile) ? forkedFile : undefined };
+			forked = { sessionId: manager!.getSessionId(), cwd: location.cwd, sessionDir: location.sessionDir, sessionFile: existsSync(forkedFile) ? forkedFile : undefined };
 			if (forked.sessionFile === undefined) {
 				await this.hub.setParent(forked.sessionId, sourceFile);
 			} else {
@@ -150,7 +200,9 @@ export class ForkService {
 		item.iconPath = new vscode.ThemeIcon("repo-forked");
 		this.controller.items.add(item);
 		if (forkPoint) {
-			void this.offerPromptRestore(forkPoint.prompt, forkPoint.references);
+			void this.offerPromptRestore(forkPoint.prompt, forkPoint.references, busy);
+		} else if (busy) {
+			void vscode.window.showInformationMessage("已从当前正在运行的轮次之前分叉出新会话，原会话继续并行运行。");
 		}
 		return item;
 	}
@@ -175,11 +227,13 @@ export class ForkService {
 	}
 
 	/** 返回需要恢复的文件；用户取消时抛出取消错误 */
-	private async confirmRestore(plan: RestorePlan): Promise<readonly FileRestore[]> {
+	private async confirmRestore(plan: RestorePlan, busy: boolean): Promise<readonly FileRestore[]> {
 		if (plan.files.length === 0 && plan.unrecordedTurns.length === 0) {
 			return [];
 		}
-		const dirty = plan.files.filter((file) => vscode.workspace.textDocuments.some((document) => document.isDirty && document.uri.scheme === "file" && samePath(document.uri.fsPath, file.path)));
+		const dirty = busy
+			? []
+			: plan.files.filter((file) => vscode.workspace.textDocuments.some((document) => document.isDirty && document.uri.scheme === "file" && samePath(document.uri.fsPath, file.path)));
 		const details: string[] = [];
 		if (plan.files.length > 0) {
 			details.push(`Pi 在分叉点之后修改过这些文件：\n${plan.files.map((file) => `  ${file.path}${file.beforeHash === null ? "（由 Pi 新建，恢复时删除）" : ""}`).join("\n")}`);
@@ -187,8 +241,11 @@ export class ForkService {
 		if (plan.unrecordedTurns.length > 0) {
 			details.push(`以下轮次是在终端中执行的，它们的文件修改无法恢复：\n${plan.unrecordedTurns.map((text) => `  ${text}`).join("\n")}`);
 		}
+		if (busy) {
+			details.push("原会话正在运行中，为避免影响并行执行，此次只分叉对话历史，不恢复工作区文件。");
+		}
 		details.push("Pi 通过 bash 等命令造成的修改不在恢复范围内。");
-		const actions = dirty.length === 0 && plan.files.length > 0 ? ["恢复文件并分叉", "只分叉"] : ["只分叉"];
+		const actions = !busy && dirty.length === 0 && plan.files.length > 0 ? ["恢复文件并分叉", "只分叉"] : ["只分叉"];
 		if (dirty.length > 0) {
 			details.push(`这些文件有未保存的修改，不能恢复：\n${dirty.map((file) => `  ${file.path}`).join("\n")}`);
 		}
@@ -244,7 +301,7 @@ export class ForkService {
 	 * VS Code 传给 forkHandler 的请求不带附件（`extHostChatSessions.ts` 的 `convertRequestDtoToRequestTurn`），
 	 * 原文和附件取自分叉点的 pi-harness.request 记录。
 	 */
-	private async offerPromptRestore(prompt: string, references: readonly ReferenceRecord[]): Promise<void> {
+	private async offerPromptRestore(prompt: string, references: readonly ReferenceRecord[], busy: boolean): Promise<void> {
 		const attachFiles: Array<vscode.Uri | { uri: vscode.Uri; range: EditorRange }> = [];
 		const others: string[] = [];
 		for (const reference of references) {
@@ -261,7 +318,8 @@ export class ForkService {
 			}
 		}
 		const note = others.length > 0 ? `（以下附件需要重新添加：${others.join("、")}）` : "";
-		const action = await vscode.window.showInformationMessage(`已从这条请求之前分叉出新会话，原会话保留。${note}`, "把原请求填入输入框");
+		const summary = busy ? "已从这条请求之前分叉出新会话，原会话继续并行运行。" : "已从这条请求之前分叉出新会话，原会话保留。";
+		const action = await vscode.window.showInformationMessage(`${summary}${note}`, "把原请求填入输入框");
 		if (action === "把原请求填入输入框") {
 			await vscode.commands.executeCommand("workbench.action.chat.open", { query: prompt, isPartialQuery: true, attachFiles });
 		}

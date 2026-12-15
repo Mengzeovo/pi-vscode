@@ -8,6 +8,7 @@ import { OPEN_DIFF_COMMAND } from "./chat/toolParts";
 import type { EditRecord } from "./edits/fileGate";
 import type { PiHub } from "./session/hub";
 import type { PiSession, SessionLocation } from "./session/piSession";
+import { stripSessionStatusPrefix } from "./sessions/sessionIndicator";
 import type { SessionList } from "./sessions/sessionList";
 import { parseSessionResource } from "./sessions/sessionUri";
 import { OperationStore } from "./backend/operationStore";
@@ -81,11 +82,15 @@ async function openDiff(hub: PiHub, sessionId: string, toolCallId: string): Prom
 	);
 }
 
+function cleanItemLabel(list: SessionList, sessionId: string, item: vscode.ChatSessionItem | undefined): string | undefined {
+	return list.baseLabel(sessionId) ?? stripSessionStatusPrefix(item?.label);
+}
+
 /** givenName 由其他命令或测试直接传入；从菜单执行时弹出输入框 */
-async function renameSession(hub: PiHub, item: vscode.ChatSessionItem | undefined, givenName: string | undefined): Promise<void> {
+async function renameSession(hub: PiHub, list: SessionList, item: vscode.ChatSessionItem | undefined, givenName: string | undefined): Promise<void> {
 	const sessionId = itemSessionId(item);
 	const location = await savedLocation(hub, sessionId);
-	const name = givenName ?? (await vscode.window.showInputBox({ prompt: "Pi 会话的新名称", value: item?.label, ignoreFocusOut: true }));
+	const name = givenName ?? (await vscode.window.showInputBox({ prompt: "Pi 会话的新名称", value: cleanItemLabel(list, sessionId, item), ignoreFocusOut: true }));
 	if (name === undefined || name.trim().length === 0) {
 		return;
 	}
@@ -103,13 +108,14 @@ async function renameSession(hub: PiHub, item: vscode.ChatSessionItem | undefine
 }
 
 /** confirmed 由其他命令或测试直接传入；从菜单执行时弹出确认对话框 */
-async function deleteSession(hub: PiHub, item: vscode.ChatSessionItem | undefined, confirmed: boolean): Promise<void> {
+async function deleteSession(hub: PiHub, list: SessionList, item: vscode.ChatSessionItem | undefined, confirmed: boolean): Promise<void> {
 	const sessionId = itemSessionId(item);
 	const location = await savedLocation(hub, sessionId);
+	const displayName = cleanItemLabel(list, sessionId, item) ?? sessionId;
 	const choice = confirmed
 		? "移到回收站"
 		: await vscode.window.showWarningMessage(
-				`把 Pi 会话“${item?.label ?? sessionId}”的会话文件移到回收站？`,
+				`把 Pi 会话“${displayName}”的会话文件移到回收站？`,
 				{ modal: true, detail: location.sessionFile },
 				"移到回收站",
 			);
@@ -124,7 +130,7 @@ async function deleteSession(hub: PiHub, item: vscode.ChatSessionItem | undefine
 	hub.notifyChanged();
 }
 
-async function continueInTerminal(hub: PiHub, item: vscode.ChatSessionItem | undefined): Promise<void> {
+async function continueInTerminal(hub: PiHub, list: SessionList, item: vscode.ChatSessionItem | undefined): Promise<void> {
 	const sessionId = itemSessionId(item);
 	const location = await savedLocation(hub, sessionId);
 	const session: PiSession = await hub.session(location);
@@ -137,8 +143,9 @@ async function continueInTerminal(hub: PiHub, item: vscode.ChatSessionItem | und
 		session.markHandedOff();
 	}
 	const runtime = await hub.runtime();
+	const displayName = cleanItemLabel(list, sessionId, item) ?? sessionId.slice(0, 8);
 	const terminal = vscode.window.createTerminal({
-		name: `Pi · ${item?.label ?? sessionId.slice(0, 8)}`,
+		name: `Pi · ${displayName}`,
 		cwd: location.cwd,
 		shellPath: runtime.nodeExecutable,
 		shellArgs: [runtime.cliEntry, "--session", location.sessionFile, "--session-dir", location.sessionDir],
@@ -169,6 +176,7 @@ async function reloadSession(hub: PiHub, item?: vscode.ChatSessionItem): Promise
 	}
 	if (!hub.isWorkspaceFolder(location.cwd)) throw new Error("Pi 会话属于其他工作目录");
 	await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "重新加载 Pi 会话" }, async (progress) => {
+		hub.clearSessionError(sessionId);
 		const session = await hub.session(location);
 		progress.report({ message: session.isBusy ? "等待当前执行结束" : "正在读取会话资源" });
 		await session.reload();
@@ -269,16 +277,16 @@ export function registerCommands(hub: PiHub, list: SessionList): vscode.Disposab
 		vscode.commands.registerCommand(OPEN_DIFF_COMMAND, guard(hub, "打开差异", (sessionId: string, toolCallId: string) => openDiff(hub, sessionId, toolCallId))),
 		vscode.commands.registerCommand(
 			"piHarness.renameSession",
-			guard(hub, "重命名 Pi 会话", (item?: vscode.ChatSessionItem, name?: unknown) => renameSession(hub, item, typeof name === "string" ? name : undefined)),
+			guard(hub, "重命名 Pi 会话", (item?: vscode.ChatSessionItem, name?: unknown) => renameSession(hub, list, item, typeof name === "string" ? name : undefined)),
 		),
 		vscode.commands.registerCommand(
 			"piHarness.deleteSession",
-			guard(hub, "删除 Pi 会话", (item?: vscode.ChatSessionItem, confirmed?: unknown) => deleteSession(hub, item, confirmed === true)),
+			guard(hub, "删除 Pi 会话", (item?: vscode.ChatSessionItem, confirmed?: unknown) => deleteSession(hub, list, item, confirmed === true)),
 		),
-		vscode.commands.registerCommand("piHarness.continueInTerminal", guard(hub, "在终端中继续 Pi 会话", (item?: vscode.ChatSessionItem) => continueInTerminal(hub, item))),
+		vscode.commands.registerCommand("piHarness.continueInTerminal", guard(hub, "在终端中继续 Pi 会话", (item?: vscode.ChatSessionItem) => continueInTerminal(hub, list, item))),
 		vscode.commands.registerCommand("piHarness.cleanSnapshots", guard(hub, "清理 Pi 快照", () => cleanSnapshots(hub))),
 		vscode.commands.registerCommand("piHarness.refreshModels", guard(hub, "刷新 Pi 模型列表", () => hub.refreshChoices())),
-		vscode.commands.registerCommand("piHarness.refreshSessions", guard(hub, "刷新 Pi 会话列表", () => list.refresh())),
+		vscode.commands.registerCommand("piHarness.refreshSessions", guard(hub, "刷新 Pi 会话列表", () => list.refresh(true))),
 		vscode.commands.registerCommand("piHarness.quoteSelection", guard(hub, "引用回复内容", () => quoteSelection(hub))),
 		vscode.commands.registerCommand("piHarness.restoreHint", () => {
 			void vscode.window.showInformationMessage(
