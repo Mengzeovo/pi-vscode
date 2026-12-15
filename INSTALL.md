@@ -1,4 +1,4 @@
-# Pi Harness 0.2.3 安装与使用
+# Pi Harness 0.2.8 安装与使用
 
 ## 运行条件
 
@@ -22,7 +22,7 @@ pi
 安装交付的扩展包：
 
 ```powershell
-code --install-extension pi-harness-0.2.3.vsix
+code --install-extension pi-harness-0.2.8.vsix
 ```
 
 在命令面板执行 **Preferences: Configure Runtime Arguments**，在 `argv.json` 的对象中加入：

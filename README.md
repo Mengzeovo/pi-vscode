@@ -49,10 +49,10 @@
    pi
    ```
 
-2. 在 VS Code 中通过 **Extensions → Install from VSIX…** 安装 `pi-harness-0.2.3.vsix`，或命令行执行：
+2. 在 VS Code 中通过 **Extensions → Install from VSIX…** 安装 `pi-harness-0.2.8.vsix`，或命令行执行：
 
    ```powershell
-   code --install-extension pi-harness-0.2.3.vsix
+   code --install-extension pi-harness-0.2.8.vsix
    ```
 
 3. 在命令面板执行 **Preferences: Configure Runtime Arguments**，向打开的 `argv.json` 中加入：
